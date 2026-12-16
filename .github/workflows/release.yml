@@ -1,0 +1,54 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Build release binaries
+        run: cargo build --release --bins
+
+      - name: Package artifacts
+        run: |
+          set -e
+          mkdir -p dist dist-lpk
+          cp target/release/bitmagnet dist/bitmagnet-linux-amd64
+          cp target/release/bitmagnet-bench dist/bitmagnet-bench-linux-amd64
+          strip dist/bitmagnet-linux-amd64 dist/bitmagnet-bench-linux-amd64 || true
+          TAG="${GITHUB_REF_NAME}"
+          tar -czf "dist/bitmagnet-rs-${TAG}-linux-amd64.tar.gz" -C dist bitmagnet-linux-amd64
+          sha256sum dist/bitmagnet-linux-amd64 dist/bitmagnet-bench-linux-amd64 "dist/bitmagnet-rs-${TAG}-linux-amd64.tar.gz" > dist/SHA256SUMS
+
+      - name: Build LPK package
+        run: |
+          set -e
+          npm i -g @lazycatcloud/lzc-cli
+          lzc-cli project release -f lzc-build.yml -o dist-lpk/application.lpk
+          cp dist-lpk/application.lpk "dist/bitmagnet-rs-${GITHUB_REF_NAME}.lpk"
+
+      - name: Create GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -e
+          TAG="${GITHUB_REF_NAME}"
+          gh release create "$TAG" \
+            dist/bitmagnet-linux-amd64 \
+            dist/bitmagnet-bench-linux-amd64 \
+            "dist/bitmagnet-rs-${TAG}-linux-amd64.tar.gz" \
+            "dist/bitmagnet-rs-${TAG}.lpk" \
+            dist/SHA256SUMS \
+            --title "bitmagnet-rs ${TAG}" \
+            --generate-notes
