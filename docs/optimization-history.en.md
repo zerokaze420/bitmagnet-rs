@@ -55,7 +55,7 @@ The 660s result does not represent long-term steady state. A follow-up 30-minute
 
 - `9278e59`: cap sampling interval/backoff, add sample claim leases, low-water fallback, and evict stale unproductive nodes.
 - `3926850`: fallback fills the full batch and adds per-tick sampling diagnostics.
-- `fa5c739`: node-pool refresh (10-minute stale TTL eviction, high-water gating, dedicated `find_node` semaphore with 40/s random-target discovery, bootstrap reseed every 5 minutes); **bench4 validation is still in progress at the time of this document update**.
+- `fa5c739`: node-pool refresh (10-minute stale TTL eviction, high-water gating, dedicated `find_node` semaphore with 40/s random-target discovery, bootstrap reseed every 5 minutes); the follow-up bench4 30-minute validation regressed to **14.48 torrents/s** average (dropping to 3–6 torrents/s at t≈489s; bench3/`3926850` was **22.12 torrents/s**), so it has been **reverted**; the current baseline remains `3926850`.
 
 5-hour run (bench3 built from `3926850`, 18000s, 30s buckets):
 

@@ -55,7 +55,7 @@
 
 - `9278e59`：限制采样 interval/backoff 上限、采样 claim lease、低水位 fallback 与旧无产节点淘汰。
 - `3926850`：fallback 补满完整 batch，并增加每 tick 采样诊断计数。
-- `fa5c739`：节点池换血（10 分钟 stale TTL 淘汰、高水位门控、`find_node` 独立信号量与 40/s 随机目标发现、bootstrap 5 分钟重播种）；**bench4 验证中，本文档更新时尚未完成**。
+- `fa5c739`：节点池换血（10 分钟 stale TTL 淘汰、高水位门控、`find_node` 独立信号量与 40/s 随机目标发现、bootstrap 5 分钟重播种）；后续 bench4 30 分钟验证中出现回归（均速 **14.48 条/s**，t≈489s 掉到 3–6 条/s；bench3/`3926850` 为 **22.12 条/s**），已 **revert**；当前基准仍为 `3926850`。
 
 5 小时长跑（bench3，`3926850` 构建，18000s，30s 桶）：
 

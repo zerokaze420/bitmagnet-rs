@@ -15,7 +15,7 @@ use crate::protocol::metainfo::requester::{MetadataRequester, RequesterConfig, R
 use crate::protocol::metainfo::Info;
 use std::collections::HashSet;
 use std::net::{IpAddr, SocketAddr};
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, SystemTime};
 use tokio::sync::{mpsc, Semaphore};
@@ -276,9 +276,7 @@ struct Inner {
     get_peers_tx: mpsc::Sender<HashRequest>,
     metadata_tx: mpsc::Sender<MetadataRequest>,
     node_sem: Arc<Semaphore>,
-    find_sem: Arc<Semaphore>,
     sample_sem: Arc<Semaphore>,
-    node_pool_high_water: AtomicUsize,
     sought_node_id: RwLock<Id>,
 }
 
@@ -327,9 +325,7 @@ impl Crawler {
             get_peers_tx,
             metadata_tx,
             node_sem: Arc::new(Semaphore::new((20 * scaling).clamp(32, 200))),
-            find_sem: Arc::new(Semaphore::new((4 * scaling).clamp(8, 40))),
             sample_sem: Arc::new(Semaphore::new((20 * scaling).clamp(32, 200))),
-            node_pool_high_water: AtomicUsize::new(0),
             sought_node_id: RwLock::new(Id::random()),
         });
 
@@ -623,10 +619,9 @@ async fn find_node_loop(inner: Arc<Inner>, shutdown: CancellationToken) {
         let cutoff = SystemTime::now()
             .checked_sub(Duration::from_secs(1))
             .unwrap_or(SystemTime::UNIX_EPOCH);
-        let batch = (4 * inner.config.scaling_factor.max(1)).clamp(8, 40);
-        let nodes = inner.ktable.get_oldest_nodes(cutoff, batch);
+        let nodes = inner.ktable.get_oldest_nodes(cutoff, 20);
         for node in nodes {
-            let Ok(permit) = inner.find_sem.clone().try_acquire_owned() else {
+            let Ok(permit) = inner.node_sem.clone().try_acquire_owned() else {
                 inner.counters.node_sem_skipped.fetch_add(1, Ordering::Relaxed);
                 break;
             };
@@ -757,15 +752,10 @@ async fn sample_infohashes_loop(inner: Arc<Inner>, shutdown: CancellationToken) 
 
 async fn node_refresh_loop(inner: Arc<Inner>, shutdown: CancellationToken) {
     loop {
-        if sleep_or_shutdown(Duration::from_secs(1), &shutdown).await {
+        if sleep_or_shutdown(Duration::from_secs(2), &shutdown).await {
             return;
         }
-        let count = inner.ktable.node_count();
-        let high_water = inner
-            .node_pool_high_water
-            .fetch_max(count, Ordering::Relaxed)
-            .max(count);
-        if high_water >= 8192 && count >= high_water {
+        if inner.ktable.node_count() > 4096 {
             let dropped = inner.ktable.evict_unproductive_nodes(32);
             if dropped > 0 {
                 inner

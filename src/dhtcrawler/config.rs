@@ -23,7 +23,7 @@ impl Default for CrawlerConfig {
         Self {
             scaling_factor: 10,
             bootstrap_nodes: default_bootstrap_nodes(),
-            reseed_bootstrap_nodes_interval: Duration::from_secs(5 * 60),
+            reseed_bootstrap_nodes_interval: Duration::from_secs(10 * 60),
             save_files_threshold: 100,
             save_pieces: false,
             rescrape_threshold: Duration::from_secs(24 * 30 * 60 * 60),
