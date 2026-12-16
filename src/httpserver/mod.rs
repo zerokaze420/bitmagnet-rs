@@ -394,7 +394,7 @@ async fn graphql_search(pool: &PgPool, input: &Value) -> Result<Value, sqlx::Err
     }
     let total_count = count_q.fetch_one(pool).await.unwrap_or(0);
     let sql = format!(
-        "SELECT t.info_hash, t.name, t.size, t.files_status, t.files_count, t.created_at, t.updated_at,
+        "SELECT t.info_hash, t.name, t.size, t.files_status::text AS files_status, t.files_count, t.created_at, t.updated_at,
                 tc.content_type, tc.video_resolution, tc.video_source, tc.video_codec,
                 tc.video_3d, tc.video_modifier, tc.release_group, tc.seeders, tc.leechers,
                 tc.published_at, tc.episodes
