@@ -8,7 +8,8 @@ Rust 版 bitmagnet-ng 后端：DHT 爬虫、BEP 9 元数据抓取、BEP 33 scrap
 - PostgreSQL 迁移兼容 bitmagnet-ng（goose 风格版本表）
 - 分类器、`torrent_contents` 入库、blocking manager
 - `/status`、`/metrics`、`/graphql`、`/torznab/api`、`/import`、`/webui`
-- LPK V2 懒猫微服应用配置与内嵌镜像
+- 原生 OIDC 登录（懒猫微服统一 OIDC，`/auth/oidc/login` 与 `/auth/oidc/callback`）
+- LPK V2 懒猫微服应用配置
 
 ## 构建
 
@@ -37,7 +38,7 @@ lzc-cli project release -f lzc-build.yml -o dist-lpk/application.lpk
 lzc-cli lpk install dist-lpk/application.lpk --apk n
 ```
 
-已发布镜像：`docker.io/erfu81856/bitmagnet-rs:0.1.1`，数据库使用官方镜像 `postgres:16-alpine`。安装后访问 `https://bitmagnet-rs.<微服域名>`。
+已发布镜像：`docker.io/erfu81856/bitmagnet-rs:0.1.2`，数据库使用官方镜像 `postgres:16-alpine`。已配置懒猫微服 OIDC 回调 `/auth/oidc/callback`，安装后访问 `https://bitmagnet-rs.<微服域名>` 自动走统一登录。
 
 ## 自动发布镜像
 

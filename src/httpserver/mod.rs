@@ -1,6 +1,7 @@
+use crate::oidc::{AuthSession, OidcClient};
 use axum::body::Bytes;
 use axum::extract::{Path, RawQuery, State};
-use axum::http::{header, HeaderValue, StatusCode};
+use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Redirect, Response};
 use axum::routing::{get, post};
@@ -9,6 +10,7 @@ use chrono::{DateTime, Utc};
 use serde_json::{json, Value};
 use sqlx::{PgPool, Row};
 use std::path::PathBuf;
+use std::sync::Arc;
 use tokio_util::sync::CancellationToken;
 
 mod webui_assets {
@@ -52,6 +54,7 @@ pub struct AppState {
     pub pool: PgPool,
     pub base_path: String,
     pub webui_dir: Option<PathBuf>,
+    pub oidc: Option<Arc<OidcClient>>,
 }
 
 pub fn build_router(state: AppState) -> Router {
@@ -66,6 +69,14 @@ pub fn build_router(state: AppState) -> Router {
         .route("/webui", get(webui_redirect))
         .route("/webui/", get(webui_index))
         .route("/webui/{*path}", get(webui_file))
+        .route("/auth/oidc/login", get(auth_oidc_login))
+        .route("/auth/oidc/callback", get(auth_oidc_callback))
+        .route("/auth/me", get(auth_me))
+        .route("/auth/logout", post(auth_logout))
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            auth_middleware,
+        ))
         .layer(middleware::from_fn(security_headers))
         .with_state(state.clone());
     if state.base_path.is_empty() {
@@ -152,7 +163,7 @@ async fn graphql_get() -> impl IntoResponse {
     )
 }
 
-async fn graphql_post(State(state): State<AppState>, body: Bytes) -> Response {
+async fn graphql_post(State(state): State<AppState>, headers: HeaderMap, body: Bytes) -> Response {
     let payload: Value = match serde_json::from_slice(&body) {
         Ok(v) => v,
         Err(err) => {
@@ -217,7 +228,38 @@ async fn graphql_post(State(state): State<AppState>, body: Bytes) -> Response {
     } else if lower.contains("savedsearch") {
         json!({ "savedSearch": { "list": { "items": [] } } })
     } else if lower.contains("auth") {
-        json!({ "auth": { "status": { "enabled": false, "authenticated": true, "user": null } } })
+        let session = session_from_headers(&state, &headers);
+        let enabled = state.oidc.is_some();
+        let authenticated = session.is_some() || !enabled;
+        let role = session
+            .as_ref()
+            .map(|s| s.role.clone())
+            .unwrap_or_else(|| "admin".to_string());
+        let username = session
+            .as_ref()
+            .map(|s| s.username.clone())
+            .unwrap_or_default();
+        let auth_method = session
+            .as_ref()
+            .map(|s| s.auth_method.clone())
+            .unwrap_or_else(|| "none".to_string());
+        json!({ "auth": {
+            "status": {
+                "enabled": enabled,
+                "allowAnonymousRead": false,
+                "hasUsers": true,
+                "proxyEnabled": false
+            },
+            "me": {
+                "authenticated": authenticated,
+                "authMethod": auth_method,
+                "role": role,
+                "username": username,
+                "user": null
+            },
+            "users": [],
+            "apiKeys": []
+        } })
     } else if lower.contains("delete") && lower.contains("torrent") {
         let hashes = variables
             .get("infoHashes")
@@ -861,15 +903,225 @@ async fn serve_webui_file(state: &AppState, path: &str) -> Response {
     }
 }
 
+fn session_from_headers(state: &AppState, headers: &HeaderMap) -> Option<AuthSession> {
+    let oidc = state.oidc.as_ref()?;
+    let mut token = None;
+    if let Some(cookie_header) = headers.get(header::COOKIE).and_then(|v| v.to_str().ok()) {
+        for part in cookie_header.split(';') {
+            let part = part.trim();
+            if let Some(value) = part.strip_prefix("bm_session=") {
+                if !value.is_empty() {
+                    token = Some(value.to_string());
+                    break;
+                }
+            }
+        }
+    }
+    if token.is_none() {
+        if let Some(auth_header) = headers
+            .get(header::AUTHORIZATION)
+            .and_then(|v| v.to_str().ok())
+        {
+            if auth_header.len() > 7 && auth_header[..7].eq_ignore_ascii_case("bearer ") {
+                token = Some(auth_header[7..].trim().to_string());
+            }
+        }
+    }
+    token.and_then(|t| oidc.verify_session(&t))
+}
+
+fn redirect_base(state: &AppState, headers: &HeaderMap) -> String {
+    let proto = headers
+        .get("x-forwarded-proto")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("https");
+    let host = headers
+        .get("x-forwarded-host")
+        .or_else(|| headers.get(header::HOST))
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("localhost:3333");
+    format!("{}://{}{}", proto, host, state.base_path)
+}
+
+async fn auth_oidc_login(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    let Some(oidc) = state.oidc.as_ref() else {
+        return (StatusCode::NOT_FOUND, "OIDC is not configured\n").into_response();
+    };
+    let base = redirect_base(&state, &headers);
+    match oidc.start_login(&base) {
+        Ok(url) => {
+            let mut response = (StatusCode::FOUND, "").into_response();
+            if let Ok(location) = HeaderValue::from_str(&url) {
+                response.headers_mut().insert(header::LOCATION, location);
+            } else {
+                return (StatusCode::INTERNAL_SERVER_ERROR, "invalid redirect url").into_response();
+            }
+            response
+        }
+        Err(err) => (StatusCode::INTERNAL_SERVER_ERROR, format!("{err}\n")).into_response(),
+    }
+}
+
+async fn auth_oidc_callback(State(state): State<AppState>, RawQuery(query): RawQuery) -> Response {
+    let Some(oidc) = state.oidc.as_ref() else {
+        return (StatusCode::NOT_FOUND, "OIDC is not configured\n").into_response();
+    };
+    let params: Vec<(String, String)> = query
+        .as_deref()
+        .map(|q| {
+            url::form_urlencoded::parse(q.as_bytes())
+                .into_owned()
+                .collect()
+        })
+        .unwrap_or_default();
+    let get = |name: &str| -> Option<String> {
+        params
+            .iter()
+            .find(|(k, _)| k == name)
+            .map(|(_, v)| v.clone())
+    };
+    if let Some(error) = get("error") {
+        let desc = get("error_description").unwrap_or_default();
+        return (
+            StatusCode::BAD_REQUEST,
+            format!("OIDC error: {error} {desc}\n"),
+        )
+            .into_response();
+    }
+    let Some(code) = get("code") else {
+        return (StatusCode::BAD_REQUEST, "missing code\n").into_response();
+    };
+    let Some(state_value) = get("state") else {
+        return (StatusCode::BAD_REQUEST, "missing state\n").into_response();
+    };
+    let session = match oidc.complete_login(&code, &state_value).await {
+        Ok(s) => s,
+        Err(err) => {
+            tracing::warn!(error = %err, "OIDC callback failed");
+            return (
+                StatusCode::UNAUTHORIZED,
+                format!("OIDC login failed: {err}\n"),
+            )
+                .into_response();
+        }
+    };
+    let token = match oidc.sign_session(&session) {
+        Ok(t) => t,
+        Err(err) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("session error: {err}\n"),
+            )
+                .into_response();
+        }
+    };
+    let cookie =
+        format!("bm_session={token}; Path=/; HttpOnly; SameSite=Lax; Secure; Max-Age=604800");
+    let redirect = format!("{}/webui/", state.base_path);
+    let mut response = (StatusCode::FOUND, "").into_response();
+    if let Ok(value) = HeaderValue::from_str(&redirect) {
+        response.headers_mut().insert(header::LOCATION, value);
+    }
+    if let Ok(value) = HeaderValue::from_str(&cookie) {
+        response.headers_mut().append(header::SET_COOKIE, value);
+    }
+    response
+}
+
+async fn auth_me(State(state): State<AppState>, headers: HeaderMap) -> Json<Value> {
+    let session = session_from_headers(&state, &headers);
+    let enabled = state.oidc.is_some();
+    Json(json!({
+        "enabled": enabled,
+        "authenticated": session.is_some() || !enabled,
+        "username": session.as_ref().map(|s| s.username.clone()).unwrap_or_default(),
+        "role": session.as_ref().map(|s| s.role.clone()).unwrap_or_else(|| if enabled { "anonymous".to_string() } else { "admin".to_string() }),
+        "authMethod": session.as_ref().map(|s| s.auth_method.clone()).unwrap_or_else(|| if enabled { "none".to_string() } else { "disabled".to_string() }),
+    }))
+}
+
+async fn auth_logout() -> Response {
+    let mut response = Json(json!({ "ok": true })).into_response();
+    if let Ok(value) =
+        HeaderValue::from_str("bm_session=; Path=/; HttpOnly; SameSite=Lax; Secure; Max-Age=0")
+    {
+        response.headers_mut().append(header::SET_COOKIE, value);
+    }
+    response
+}
+
+async fn auth_middleware(
+    State(state): State<AppState>,
+    req: axum::extract::Request,
+    next: Next,
+) -> Response {
+    let Some(oidc_enabled) = state.oidc.as_ref().map(|_| ()) else {
+        return next.run(req).await;
+    };
+    let _ = oidc_enabled;
+    let path = req.uri().path().to_string();
+    let relative = if !state.base_path.is_empty() {
+        path.strip_prefix(&state.base_path)
+            .unwrap_or(&path)
+            .to_string()
+    } else {
+        path.clone()
+    };
+    if relative.starts_with("/auth/")
+        || relative == "/status"
+        || relative == "/favicon.ico"
+        || relative.starts_with("/webui/assets/")
+        || relative.ends_with(".svg")
+        || relative.ends_with(".png")
+    {
+        return next.run(req).await;
+    }
+    let session = session_from_headers(&state, req.headers());
+    if session.is_none() {
+        if relative == "/" || relative == "/webui" || relative == "/webui/" {
+            let location = format!("{}/auth/oidc/login", state.base_path);
+            if let Ok(value) = HeaderValue::from_str(&location) {
+                let mut response = (StatusCode::FOUND, "").into_response();
+                response.headers_mut().insert(header::LOCATION, value);
+                return response;
+            }
+        }
+        if relative.starts_with("/torznab") {
+            return torznab_xml_error(StatusCode::UNAUTHORIZED, 100, "Incorrect user credentials");
+        }
+        if relative.starts_with("/graphql")
+            || relative.starts_with("/import")
+            || relative.starts_with("/metrics")
+        {
+            return (StatusCode::UNAUTHORIZED, "unauthorized\n").into_response();
+        }
+    }
+    if let Some(session) = &session {
+        if (relative.starts_with("/import") || relative.starts_with("/metrics"))
+            && !session.is_admin()
+        {
+            return (StatusCode::FORBIDDEN, "forbidden\n").into_response();
+        }
+    }
+    next.run(req).await
+}
+
 pub async fn serve(
     config: HttpConfig,
     pool: PgPool,
     shutdown: CancellationToken,
 ) -> std::io::Result<()> {
+    let oidc = OidcClient::from_env()
+        .await
+        .map_err(|err| std::io::Error::other(format!("OIDC configuration error: {err}")))?;
+    if oidc.is_some() {
+        tracing::info!("OIDC authentication enabled");
+    }
     let state = AppState {
         pool,
         base_path: config.normalized_base_path(),
         webui_dir: config.webui_dir,
+        oidc: oidc.map(Arc::new),
     };
     let router = build_router(state);
     let bind_addr = if config.local_address.starts_with(':') {
@@ -919,6 +1171,7 @@ mod tests {
             pool,
             base_path: "/bitmagnet".to_string(),
             webui_dir: None,
+            oidc: None,
         };
         let app = build_router(state);
         let res = app
@@ -951,6 +1204,68 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn oidc_middleware_enforces_session_and_allows_cookie() {
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .connect_lazy("postgres://localhost/none")
+            .unwrap();
+        let oidc = Arc::new(OidcClient::test_client());
+        let state = AppState {
+            pool,
+            base_path: String::new(),
+            webui_dir: None,
+            oidc: Some(oidc.clone()),
+        };
+        let app = build_router(state);
+
+        let res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/torznab/api?t=caps")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::UNAUTHORIZED);
+
+        let res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/webui/")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::FOUND);
+        assert_eq!(
+            res.headers().get("location").unwrap().to_str().unwrap(),
+            "/auth/oidc/login"
+        );
+
+        let session = AuthSession {
+            sub: "u1".to_string(),
+            username: "alice".to_string(),
+            role: "admin".to_string(),
+            auth_method: "oidc".to_string(),
+        };
+        let token = oidc.sign_session(&session).unwrap();
+        let res = app
+            .oneshot(
+                Request::builder()
+                    .uri("/torznab/api?t=caps")
+                    .header("cookie", format!("bm_session={token}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
     async fn embedded_webui_index_is_served() {
         let pool = sqlx::postgres::PgPoolOptions::new()
             .connect_lazy("postgres://localhost/none")
@@ -959,6 +1274,7 @@ mod tests {
             pool,
             base_path: String::new(),
             webui_dir: None,
+            oidc: None,
         };
         let app = build_router(state);
         let res = app
