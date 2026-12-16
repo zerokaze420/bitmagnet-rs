@@ -1,0 +1,91 @@
+# 优化历程与测试脚本
+
+[简体中文](./optimization-history.md) | [English](./optimization-history.en.md)
+
+本文记录 `bitmagnet-rs` DHT 爬虫的 11 个优化里程碑、无效/回退方向，以及测试与观测脚本用法。测试环境、标准命令与完整数据见 [benchmark.md](./benchmark.md)。
+
+## 优化里程碑
+
+以下均为同一台远端测试机上的真实 DHT 抓取结果（`scaling_factor=10`）：
+
+| 阶段 | 主要改动 | 时长 | 速率（条/s） | 备注 |
+|---|---|---:|---:|---|
+| 基线 | 完整应用前的初始真实基线 | 120s | 2.16 | 起始基线 |
+| 1 | metadata 并发、get_peers 回退、非阻塞 hash 投递 | 90s | 5.74 | 首批优化 |
+| 2 | 独立采样信号量、KTable 节点去重、满表前置检查 | 90s | 6.18 | 发现节点池/调度瓶颈 |
+| 3 | 全链路并发扩展与 metadata 并发提升 | 90s | 13.44 | 吞吐大幅提升 |
+| 4 | 并发提升到 850 级、缓存/队列扩容 | 90s | 17.00 | 接近 1,000 条/分 |
+| 5 | 私有/非法/IPv6 peer 过滤与阶段计数器 | 90s | 17.45 | 继续稳定提升 |
+| 6 | 缓存排序修复、采样间隔与节点池调整 | 120s | 19.61 | 首次 120s 超过 1,000 条/分 |
+| 7 | peer connect timeout 800ms、metadata 重试、去重统计 | 90s | 23.87 | peer 连接失败管理 |
+| 8 | UDP `SO_RCVBUF=8MB` 消除接收缓冲丢包、启动爬升优化 | 90s | 28.13 | 发现并修复 RcvbufErrors |
+| 9 | KTable `NODES_K=640`、采样节点池扩大、间隔调整 | 90s | 31.25 | 减少重复采样 |
+| 10 | 最终 120s 验收 | **120s** | **32.95** | **3,954 条 / 120s ≈ 1,977 条/分，CPU 63%，RSS 113 MB** |
+
+最终 120s 实测关键资源：1 vCPU 上 CPU 约 63%，进程峰值 RSS 约 113 MB，主机网络接收约 2.7 MiB/s；`unique_torrents=3954`，没有重复计数。
+
+## 无效与回退方向
+
+以下方向在迭代中已被验证收益有限或会引入负收益，不建议回退到这些做法：
+
+- **未解决底层瓶颈前盲目加并发**：UDP 接收缓冲、缓存、节点池与调度瓶颈未修复时，继续提高 `scaling_factor` 或 metadata 并发收益很小，甚至会放大丢包与排队。
+- **未扩大 UDP 接收缓冲时堆并发**：`SO_RCVBUF=8MB` 之前，接收缓冲溢出导致 `RcvbufErrors` 丢包；此时增加并发只会增加无效发送。
+- **回退节点去重 / peer 过滤**：KTable 节点去重、采样节点去重以及私有/非法/IPv6 peer 过滤可减少重复采样和无效 peer 请求，回退会明显降低吞吐。
+- **把 90s 结果作为验收口径**：90s 受前 15–30s 冷启动爬升和短时波动影响大，不能与 120s 结果混用或横向比较。
+- **关闭 metadata 重试与连接超时管理**：会降低 peer 连接失败后的恢复效率，导致有效元数据产出下降。
+- **只做纯 crawl 结果并类推端到端性能**：完整应用还包含 PostgreSQL 写入、HTTP/API、WebUI 与分类处理，端到端吞吐明显低于纯 crawl；优化时需区分口径分别观测。
+
+## 测试与观测脚本
+
+两个脚本都在 `scripts/`，并已加可执行权限。
+
+### `scripts/dht-bench.sh`
+
+按标准参数运行真实 DHT crawl 基准，默认：
+
+```text
+--duration-secs 120 --scaling-factor 10 --report-interval-secs 20 --json
+```
+
+结果同时打印到 stdout 并保存为 JSON（默认 `bench-results/dht-bench-<timestamp>.json`）：
+
+```bash
+# 标准 120s
+scripts/dht-bench.sh
+
+# 传参覆盖默认值
+scripts/dht-bench.sh --duration-secs 90 --scaling-factor 10
+scripts/dht-bench.sh --duration-secs 120 --metadata-timeout-ms 6000 --dht-query-timeout-ms 4000
+
+# 指定输出文件或二进制
+OUT_FILE=bench-results/run.json scripts/dht-bench.sh
+BITMAGNET_BENCH=/path/to/bitmagnet-bench scripts/dht-bench.sh
+```
+
+### `scripts/dht-bench-observe.sh`
+
+在 bench 运行期间从 `/proc` 每 N 秒采样目标进程的 CPU、RSS、fd 数和网络收发，输出 CSV 时间序列：
+
+```bash
+# 观察指定 PID，每 5 秒采样，持续 130 秒
+scripts/dht-bench-observe.sh --pid <pid> --interval 5 --duration 130
+
+# 自动探测正在运行的 bitmagnet-bench crawl / bitmagnet 进程
+scripts/dht-bench-observe.sh --interval 5 --duration 130
+
+# 后台运行 bench 并同时观测
+./dist/bitmagnet-bench-linux-amd64 crawl \
+  --duration-secs 120 --scaling-factor 10 --report-interval-secs 20 --json \
+  > /tmp/dht-bench.json &
+BENCH_PID=$!
+scripts/dht-bench-observe.sh --pid "$BENCH_PID" --interval 5 --duration 130
+wait "$BENCH_PID"
+```
+
+CSV 列：
+
+```text
+timestamp,elapsed_s,rss_kb,cpu_percent,fd_count,net_rx_bytes,net_tx_bytes,net_rx_bps,net_tx_bps
+```
+
+说明：CPU 来自 `/proc/<pid>/stat` 的 utime+stime 差值；RSS 来自 `/proc/<pid>/status` 的 `VmRSS`；fd 数统计 `/proc/<pid>/fd`；网络收发来自 `/proc/<pid>/net/dev` 非 loopback 接口汇总（属于网络命名空间总量，不是严格单进程网络流量）。
