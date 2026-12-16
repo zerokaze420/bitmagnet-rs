@@ -4,6 +4,19 @@
 
 This document records the conditions, methodology, results, and caveats for real-DHT crawl benchmarks of `bitmagnet-rs`. See [optimization-history.en.md](./optimization-history.en.md) for the optimization timeline.
 
+## Benchmark history
+
+| Date | Commit | Duration | Conditions | Result (torrents/s) | Verdict |
+|---|---|---|---|---:|---|
+| 2026-12-16 | `3dd4670` | 120s | bench-host 1C/512M pure crawl, scaling_factor=10 | **32.95** (3,954 torrents) | kept |
+| 2026-12-16 | `0b93702` | 660s | same | before 18.22 → after **28.41** (18,748 unique) | kept (660s window only) |
+| 2026-12-17 | `9278e59` | 30min | same | **18.33** (32,992 torrents; drops after t≈671s) | kept (intermediate; superseded by `3926850`) |
+| 2026-12-17 | `3926850` | 30min | same | **22.12** (39,821 torrents) | **kept (current best baseline)** |
+| 2026-12-17 | `fa5c739` | 30min | same (bench4) | **14.48** (26,058 torrents; drops to 3–6/s at t≈489s) | **reverted** |
+| 2026-12-17 | `3926850` | 5h | same (bench3) | **11.69** (210,421 unique; 701 torrents/min) | kept (long-run record) |
+
+> Every future benchmark round must add a new row to this table and update the corresponding charts and `optimization-history` docs.
+
 ## Test conditions
 
 Unless stated otherwise, pure DHT crawler benchmarks were run in this environment:
@@ -155,7 +168,7 @@ Command:
 - First 10 minutes peaked at about **35.4 torrents/s**, then gradually declined; final buckets were **7.9–8.8 torrents/s**, and the fifth hour averaged **8.7 torrents/s (523 torrents/min)**.
 - This was **not sampling starvation**: `sample_ok` stayed stable at 36–39/s and sampling tasks kept running.
 - The cause was **rising duplicate hash share (dedup saturation)**: `sample_hashes_new` fell from 164/s to 79/s while `ignored` rose from 208/s to 291/s, reducing useful `get_peers`/`metadata` output; the node pool also declined from 13.4k to 9.8k under eviction.
-- Follow-up node-pool refresh commit `fa5c739` (stale TTL eviction, high-water gating, dedicated `find_node` semaphore) is being validated in bench4 and is not yet complete.
+- Follow-up node-pool refresh commit `fa5c739` (stale TTL eviction, high-water gating, dedicated `find_node` semaphore) regressed in the bench4 30-minute validation (**14.48 torrents/s**, dropping to 3–6 torrents/s at t≈489s; bench3/`3926850` was 22.12 torrents/s), so it has been **reverted**; the current baseline remains `3926850`.
 
 <style>
 .chart-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(320px,1fr));gap:16px;margin:20px 0}
