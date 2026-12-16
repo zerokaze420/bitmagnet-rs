@@ -3,3 +3,4 @@
 webui/node_modules
 /dist
 /dist-lpk/
+.lzc-cli-cache/
