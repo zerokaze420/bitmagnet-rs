@@ -1,8 +1,8 @@
 pub mod banning;
 pub mod requester;
 
+use crate::protocol::bencode::Bencode;
 use crate::protocol::id::Id;
-use bendy::decoding::{Decoder, FromBencode};
 use bendy::value::Value;
 use sha1::{Digest, Sha1};
 use std::collections::BTreeMap;
@@ -108,115 +108,82 @@ pub fn parse_meta_info_bytes(info_hash: Id, bytes: &[u8]) -> Result<Info, Metain
 }
 
 pub fn parse_info_dict(bytes: &[u8]) -> Result<Info, MetainfoError> {
-    let mut decoder = Decoder::new(bytes).with_max_depth(16);
-    let object = decoder
-        .next_object()
-        .map_err(|e| MetainfoError::Bencode(e.to_string()))?
-        .ok_or_else(|| MetainfoError::Bencode("empty info dictionary".to_string()))?;
-    let value = <Value<'_> as FromBencode>::decode_bencode_object(object)
-        .map_err(|e| MetainfoError::Bencode(e.to_string()))?
-        .into_owned();
-    let dict = match value {
-        Value::Dict(d) => d,
-        other => {
-            return Err(MetainfoError::Invalid(format!(
-                "expected dict, got {other:?}"
-            )))
+    let mut c = Bencode::new(bytes);
+    c.expect(b'd').map_err(MetainfoError::Bencode)?;
+    let mut info = Info::default();
+    while c.peek() != Some(b'e') {
+        if c.peek().is_none() {
+            return Err(MetainfoError::Bencode(
+                "unterminated info dictionary".to_string(),
+            ));
         }
-    };
-
-    fn lookup<'a, 'b, 'c>(
-        dict: &'a BTreeMap<std::borrow::Cow<'b, [u8]>, Value<'c>>,
-        key: &str,
-    ) -> Option<&'a Value<'c>> {
-        dict.iter()
-            .find(|(k, _)| k.as_ref() == key.as_bytes())
-            .map(|(_, v)| v)
-    }
-
-    let name = lookup(&dict, "name")
-        .and_then(value_to_string)
-        .unwrap_or_default();
-    let length = lookup(&dict, "length").and_then(value_to_i64).unwrap_or(0);
-    let pieces = lookup(&dict, "pieces")
-        .and_then(value_to_bytes)
-        .unwrap_or_default();
-    let piece_length = lookup(&dict, "piece length")
-        .and_then(value_to_i64)
-        .unwrap_or(0);
-    let private = lookup(&dict, "private")
-        .and_then(value_to_i64)
-        .map(|v| v != 0);
-    let meta_version = lookup(&dict, "meta version").and_then(value_to_i64);
-
-    let mut files = Vec::new();
-    if let Some(Value::List(list)) = lookup(&dict, "files") {
-        for item in list {
-            if let Value::Dict(fdict) = item {
-                let f_len = lookup(fdict, "length").and_then(value_to_i64).unwrap_or(0);
-                let mut path = Vec::new();
-                if let Some(Value::List(parts)) = lookup(fdict, "path") {
-                    for part in parts {
-                        if let Some(s) = value_to_string(part) {
-                            path.push(s);
+        let key = c.read_bytes().map_err(MetainfoError::Bencode)?;
+        match key {
+            b"name" => {
+                info.name =
+                    String::from_utf8(c.read_bytes().map_err(MetainfoError::Bencode)?.to_vec())
+                        .unwrap_or_default();
+            }
+            b"length" => info.length = c.read_int().map_err(MetainfoError::Bencode)?,
+            b"piece length" => {
+                info.piece_length = c.read_int().map_err(MetainfoError::Bencode)?;
+            }
+            b"pieces" => {
+                info.pieces = c.read_bytes().map_err(MetainfoError::Bencode)?.to_vec();
+            }
+            b"private" => {
+                info.private = Some(c.read_int().map_err(MetainfoError::Bencode)? != 0);
+            }
+            b"meta version" => {
+                info.meta_version = Some(c.read_int().map_err(MetainfoError::Bencode)?);
+            }
+            b"files" => {
+                c.expect(b'l').map_err(MetainfoError::Bencode)?;
+                while c.peek() != Some(b'e') {
+                    if c.peek().is_none() {
+                        return Err(MetainfoError::Bencode(
+                            "unterminated files list".to_string(),
+                        ));
+                    }
+                    c.expect(b'd').map_err(MetainfoError::Bencode)?;
+                    let mut file = FileInfo::default();
+                    while c.peek() != Some(b'e') {
+                        if c.peek().is_none() {
+                            return Err(MetainfoError::Bencode(
+                                "unterminated file dict".to_string(),
+                            ));
+                        }
+                        let file_key = c.read_bytes().map_err(MetainfoError::Bencode)?;
+                        match file_key {
+                            b"length" => {
+                                file.length = c.read_int().map_err(MetainfoError::Bencode)?
+                            }
+                            b"path" => {
+                                c.expect(b'l').map_err(MetainfoError::Bencode)?;
+                                while c.peek() != Some(b'e') {
+                                    let seg = c.read_bytes().map_err(MetainfoError::Bencode)?;
+                                    file.path.push(String::from_utf8_lossy(seg).into_owned());
+                                }
+                                c.expect(b'e').map_err(MetainfoError::Bencode)?;
+                            }
+                            b"attr" => {
+                                let attr = c.read_bytes().map_err(MetainfoError::Bencode)?;
+                                file.attr = Some(String::from_utf8_lossy(attr).into_owned());
+                            }
+                            _ => c.skip_value().map_err(MetainfoError::Bencode)?,
                         }
                     }
+                    c.expect(b'e').map_err(MetainfoError::Bencode)?;
+                    info.files.push(file);
                 }
-                let attr = lookup(fdict, "attr").and_then(value_to_string);
-                files.push(FileInfo {
-                    length: f_len,
-                    path,
-                    attr,
-                });
+                c.expect(b'e').map_err(MetainfoError::Bencode)?;
             }
+            _ => c.skip_value().map_err(MetainfoError::Bencode)?,
         }
     }
-
-    let file_tree = lookup(&dict, "file tree").and_then(|v| match v {
-        Value::Dict(d) => Some(
-            d.iter()
-                .map(|(k, v)| {
-                    (
-                        String::from_utf8_lossy(k).into_owned(),
-                        v.clone().into_owned(),
-                    )
-                })
-                .collect(),
-        ),
-        _ => None,
-    });
-
-    Ok(Info {
-        name,
-        length,
-        files,
-        piece_length,
-        pieces,
-        private,
-        meta_version,
-        file_tree,
-    })
-}
-
-fn value_to_i64(v: &Value<'_>) -> Option<i64> {
-    match v {
-        Value::Integer(i) => Some(*i),
-        _ => None,
-    }
-}
-
-fn value_to_bytes(v: &Value<'_>) -> Option<Vec<u8>> {
-    match v {
-        Value::Bytes(b) => Some(b.to_vec()),
-        _ => None,
-    }
-}
-
-fn value_to_string(v: &Value<'_>) -> Option<String> {
-    match v {
-        Value::Bytes(b) => String::from_utf8(b.to_vec()).ok(),
-        _ => None,
-    }
+    c.expect(b'e').map_err(MetainfoError::Bencode)?;
+    info.file_tree = None;
+    Ok(info)
 }
 
 #[cfg(test)]

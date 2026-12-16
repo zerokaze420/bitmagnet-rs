@@ -44,7 +44,9 @@ fn sample_nodes(count: u8, v6: bool) -> Vec<NodeInfo> {
             id: sample_id(i + 10),
             addr: if v6 {
                 NodeAddr::new(
-                    IpAddr::V6(std::net::Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, i as u16)),
+                    IpAddr::V6(std::net::Ipv6Addr::new(
+                        0x2001, 0xdb8, 0, 0, 0, 0, 0, i as u16,
+                    )),
                     6881,
                 )
             } else {
@@ -155,7 +157,10 @@ fn bench_ktable(c: &mut Criterion) {
             bytes[19] = 0x55;
             (
                 Id(bytes),
-                SocketAddr::new(IpAddr::V4(Ipv4Addr::new(10, 0, (i >> 8) as u8, i as u8)), 6881),
+                SocketAddr::new(
+                    IpAddr::V4(Ipv4Addr::new(10, 0, (i >> 8) as u8, i as u8)),
+                    6881,
+                ),
             )
         })
         .collect();
@@ -209,17 +214,16 @@ fn bench_ktable(c: &mut Criterion) {
 }
 
 fn bench_metainfo(c: &mut Criterion) {
-    let info_bytes = std::fs::read(
-        "internal/protocol/metainfo/examples/ubuntu-23.04-desktop-amd64.iso.torrent",
-    )
-    .unwrap_or_default();
+    let info_bytes =
+        std::fs::read("internal/protocol/metainfo/examples/ubuntu-23.04-desktop-amd64.iso.torrent")
+            .unwrap_or_default();
     if !info_bytes.is_empty() {
         // Torrent file includes top-level dict; use a synthetic multi-file info dict instead if needed.
         if let Ok(torrent) = bitmagnet_rs::protocol::metainfo::parse_info_dict(&info_bytes) {
             debug_assert!(!torrent.name.is_empty());
         }
     }
-    let synthetic = b"d5:filesld6:lengthi1048576e4:pathl5:a.mkvee6:lengthi2097152e4:pathl5:b.mkveee4:name12:sample.rel.26ee12:piece lengthi262144e6:pieces20:01234567890123456789ee";
+    let synthetic = b"d5:filesld6:lengthi1048576e4:pathl5:a.mkveed6:lengthi2097152e4:pathl5:b.mkveee4:name4:test12:piece lengthi262144e6:pieces20:01234567890123456789ee";
     let mut group = c.benchmark_group("metainfo");
     group.bench_function("parse_multi_file_info", |b| {
         b.iter(|| {

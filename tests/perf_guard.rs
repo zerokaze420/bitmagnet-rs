@@ -85,9 +85,12 @@ fn ktable_and_metainfo_performance_guard() {
         samples.push(start.elapsed().as_nanos());
     }
     let closest = median_ns(samples);
-    assert!(closest < 5_000_000, "ktable closest regression: {closest}ns");
+    assert!(
+        closest < 5_000_000,
+        "ktable closest regression: {closest}ns"
+    );
 
-    let synthetic = b"d5:filesld6:lengthi1048576e4:pathl5:a.mkvee6:lengthi2097152e4:pathl5:b.mkveee4:name12:sample.rel.26ee12:piece lengthi262144e6:pieces20:01234567890123456789ee";
+    let synthetic = b"d5:filesld6:lengthi1048576e4:pathl5:a.mkveed6:lengthi2097152e4:pathl5:b.mkveee4:name4:test12:piece lengthi262144e6:pieces20:01234567890123456789ee";
     let mut samples = Vec::with_capacity(1000);
     for _ in 0..1000 {
         let start = Instant::now();

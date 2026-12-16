@@ -1,8 +1,6 @@
 use super::parse_meta_info_bytes;
-use crate::protocol::bencode::prefix_len;
+use crate::protocol::bencode::Bencode;
 use crate::protocol::id::Id;
-use bendy::decoding::FromBencode;
-use bendy::value::Value;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::time::Duration;
@@ -228,27 +226,13 @@ where
             "first extension message is not an extension handshake".into(),
         ));
     }
-    let (value, _) = decode_value(&message[2..])
-        .map_err(|e| RequesterError::ExtensionHandshake(e.to_string()))?;
-    let dict = match value {
-        Value::Dict(d) => d,
-        _ => {
-            return Err(RequesterError::ExtensionHandshake(
-                "root dict is not a dict".into(),
-            ))
-        }
-    };
-    let metadata_size = dict_get_i64(&dict, "metadata_size")
-        .ok_or_else(|| RequesterError::ExtensionHandshake("missing metadata_size".into()))?;
+    let (metadata_size, ut_metadata) =
+        parse_handshake_dict(&message[2..]).map_err(RequesterError::ExtensionHandshake)?;
     if metadata_size <= 0 || metadata_size as usize >= MAX_METADATA_SIZE {
         return Err(RequesterError::ExtensionHandshake(
             "metadata too big or its size is less than or equal zero".into(),
         ));
     }
-    let m = dict_get_dict(&dict, "m")
-        .ok_or_else(|| RequesterError::ExtensionHandshake("missing m dict".into()))?;
-    let ut_metadata = dict_get_i64(m, "ut_metadata")
-        .ok_or_else(|| RequesterError::ExtensionHandshake("missing ut_metadata".into()))?;
     if ut_metadata <= 0 || ut_metadata >= 255 {
         return Err(RequesterError::ExtensionHandshake(
             "ut_metadata is not an uint8".into(),
@@ -257,39 +241,64 @@ where
     Ok((metadata_size as usize, ut_metadata as u8))
 }
 
-fn decode_value(bytes: &[u8]) -> Result<(Value<'static>, usize), RequesterError> {
-    let end = prefix_len(bytes).map_err(RequesterError::Metadata)?;
-    let mut decoder = bendy::decoding::Decoder::new(&bytes[..end]).with_max_depth(16);
-    let object = decoder
-        .next_object()
-        .map_err(|e| RequesterError::Metadata(e.to_string()))?
-        .ok_or_else(|| RequesterError::Metadata("empty bencode".into()))?;
-    let value = <Value<'_> as FromBencode>::decode_bencode_object(object)
-        .map_err(|e| RequesterError::Metadata(e.to_string()))?
-        .into_owned();
-    Ok((value, end))
-}
-
-type BencodeDict = std::collections::BTreeMap<std::borrow::Cow<'static, [u8]>, Value<'static>>;
-
-fn dict_get<'a>(dict: &'a BencodeDict, key: &str) -> Option<&'a Value<'static>> {
-    dict.iter()
-        .find(|(k, _)| k.as_ref() == key.as_bytes())
-        .map(|(_, v)| v)
-}
-
-fn dict_get_i64(dict: &BencodeDict, key: &str) -> Option<i64> {
-    match dict_get(dict, key) {
-        Some(Value::Integer(i)) => Some(*i),
-        _ => None,
+fn parse_handshake_dict(bytes: &[u8]) -> Result<(i64, i64), String> {
+    let mut c = Bencode::new(bytes);
+    c.expect(b'd')?;
+    let mut metadata_size = None;
+    let mut ut_metadata = None;
+    while c.peek() != Some(b'e') {
+        if c.peek().is_none() {
+            return Err("unterminated extension handshake".into());
+        }
+        let key = c.read_bytes()?;
+        match key {
+            b"metadata_size" => metadata_size = Some(c.read_int()?),
+            b"m" => {
+                c.expect(b'd')?;
+                while c.peek() != Some(b'e') {
+                    if c.peek().is_none() {
+                        return Err("unterminated m dict".into());
+                    }
+                    let inner_key = c.read_bytes()?;
+                    if inner_key == b"ut_metadata" {
+                        ut_metadata = Some(c.read_int()?);
+                    } else {
+                        c.skip_value()?;
+                    }
+                }
+                c.expect(b'e')?;
+            }
+            _ => c.skip_value()?,
+        }
     }
+    c.expect(b'e')?;
+    let metadata_size = metadata_size.ok_or_else(|| "missing metadata_size".to_string())?;
+    let ut_metadata = ut_metadata.ok_or_else(|| "missing ut_metadata".to_string())?;
+    Ok((metadata_size, ut_metadata))
 }
 
-fn dict_get_dict<'a>(dict: &'a BencodeDict, key: &str) -> Option<&'a BencodeDict> {
-    match dict_get(dict, key) {
-        Some(Value::Dict(d)) => Some(d),
-        _ => None,
+fn parse_ext_dict(bytes: &[u8]) -> Result<(i64, i64, usize), RequesterError> {
+    let mut c = Bencode::new(bytes);
+    c.expect(b'd').map_err(RequesterError::Metadata)?;
+    let mut msg_type = None;
+    let mut piece = None;
+    while c.peek() != Some(b'e') {
+        if c.peek().is_none() {
+            return Err(RequesterError::Metadata(
+                "unterminated extension dict".into(),
+            ));
+        }
+        let key = c.read_bytes().map_err(RequesterError::Metadata)?;
+        match key {
+            b"msg_type" => msg_type = Some(c.read_int().map_err(RequesterError::Metadata)?),
+            b"piece" => piece = Some(c.read_int().map_err(RequesterError::Metadata)?),
+            _ => c.skip_value().map_err(RequesterError::Metadata)?,
+        }
     }
+    c.expect(b'e').map_err(RequesterError::Metadata)?;
+    let msg_type = msg_type.ok_or_else(|| RequesterError::Metadata("missing msg_type".into()))?;
+    let piece = piece.ok_or_else(|| RequesterError::Metadata("missing piece".into()))?;
+    Ok((msg_type, piece, c.position()))
 }
 
 pub async fn request_all_pieces<W>(
@@ -302,27 +311,19 @@ where
 {
     let n_pieces = metadata_size.div_ceil(METADATA_PIECE_SIZE);
     let mut buf = Vec::with_capacity(n_pieces * 32);
+    const PREFIX: &[u8] = b"d8:msg_typei0e5:piecei";
+    let mut digits = String::with_capacity(8);
     for piece in 0..n_pieces {
-        let mut dict = std::collections::BTreeMap::new();
-        dict.insert(
-            std::borrow::Cow::Borrowed(b"msg_type".as_slice()),
-            Value::Integer(0),
-        );
-        dict.insert(
-            std::borrow::Cow::Borrowed(b"piece".as_slice()),
-            Value::Integer(piece as i64),
-        );
-        let mut enc = bendy::encoding::Encoder::new();
-        enc.emit(&Value::Dict(dict))
-            .map_err(|e| RequesterError::Metadata(e.to_string()))?;
-        let ext = enc
-            .get_output()
-            .map_err(|e| RequesterError::Metadata(e.to_string()))?;
-        let body_len = 2 + ext.len();
+        digits.clear();
+        digits.push_str(&piece.to_string());
+        let ext_len = PREFIX.len() + digits.len() + 2;
+        let body_len = 2 + ext_len;
         buf.extend_from_slice(&(body_len as u32).to_be_bytes());
         buf.push(EXTENSION_ID_LTEP);
         buf.push(ut_metadata);
-        buf.extend_from_slice(&ext);
+        buf.extend_from_slice(PREFIX);
+        buf.extend_from_slice(digits.as_bytes());
+        buf.extend_from_slice(b"ee");
     }
     w.write_all(&buf).await?;
     Ok(())
@@ -353,17 +354,7 @@ where
                 "extension message too short".into(),
             ));
         }
-        let (value, end) = decode_value(&message[2..])?;
-        let dict = match value {
-            Value::Dict(d) => d,
-            _ => {
-                return Err(RequesterError::Metadata(
-                    "extension dict is not a dict".into(),
-                ))
-            }
-        };
-        let msg_type = dict_get_i64(&dict, "msg_type")
-            .ok_or_else(|| RequesterError::Metadata("missing msg_type".into()))?;
+        let (msg_type, piece, end) = parse_ext_dict(&message[2..])?;
         if msg_type == 2 {
             return Err(RequesterError::PeerRejected);
         }
@@ -376,8 +367,6 @@ where
             }
             continue;
         }
-        let piece = dict_get_i64(&dict, "piece")
-            .ok_or_else(|| RequesterError::Metadata("missing piece".into()))?;
         if piece < 0 || piece as usize >= num_pieces {
             return Err(RequesterError::Metadata(format!(
                 "metadata piece index {piece} out of range [0, {num_pieces})"
@@ -492,6 +481,7 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+    use bendy::value::Value;
     use sha1::{Digest, Sha1};
     use tokio::net::TcpListener;
 

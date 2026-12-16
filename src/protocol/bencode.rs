@@ -1,87 +1,139 @@
-pub fn prefix_len(bytes: &[u8]) -> Result<usize, String> {
-    let mut index = 0;
-    scan_value(bytes, &mut index, 0)?;
-    Ok(index)
+pub struct Bencode<'a> {
+    buf: &'a [u8],
+    pos: usize,
 }
 
-fn scan_value(bytes: &[u8], index: &mut usize, depth: usize) -> Result<(), String> {
-    if depth > 64 {
-        return Err("bencode nesting too deep".to_string());
+impl<'a> Bencode<'a> {
+    pub fn new(buf: &'a [u8]) -> Self {
+        Self { buf, pos: 0 }
     }
-    let Some(&first) = bytes.get(*index) else {
-        return Err("unexpected end of bencode input".to_string());
-    };
-    match first {
-        b'i' => {
-            *index += 1;
-            let start = *index;
-            while let Some(&b) = bytes.get(*index) {
-                if b == b'e' {
-                    if *index == start {
-                        return Err("empty bencode integer".to_string());
+
+    pub fn position(&self) -> usize {
+        self.pos
+    }
+
+    pub fn remaining(&self) -> &'a [u8] {
+        &self.buf[self.pos..]
+    }
+
+    pub fn peek(&self) -> Option<u8> {
+        self.buf.get(self.pos).copied()
+    }
+
+    pub fn expect(&mut self, byte: u8) -> Result<(), String> {
+        if self.peek() == Some(byte) {
+            self.pos += 1;
+            Ok(())
+        } else {
+            Err(format!(
+                "expected '{}' at offset {}",
+                byte as char, self.pos
+            ))
+        }
+    }
+
+    pub fn read_int(&mut self) -> Result<i64, String> {
+        self.expect(b'i')?;
+        let start = self.pos;
+        while let Some(&b) = self.buf.get(self.pos) {
+            if b == b'e' {
+                let s =
+                    std::str::from_utf8(&self.buf[start..self.pos]).map_err(|e| e.to_string())?;
+                self.pos += 1;
+                return s.parse::<i64>().map_err(|e| e.to_string());
+            }
+            if !(b == b'-' || b.is_ascii_digit()) {
+                return Err("invalid bencode integer".to_string());
+            }
+            self.pos += 1;
+        }
+        Err("unterminated bencode integer".to_string())
+    }
+
+    pub fn read_bytes(&mut self) -> Result<&'a [u8], String> {
+        let start = self.pos;
+        while let Some(&b) = self.buf.get(self.pos) {
+            if b == b':' {
+                let s =
+                    std::str::from_utf8(&self.buf[start..self.pos]).map_err(|e| e.to_string())?;
+                let len: usize = s
+                    .parse()
+                    .map_err(|e: std::num::ParseIntError| e.to_string())?;
+                self.pos += 1;
+                let end = self
+                    .pos
+                    .checked_add(len)
+                    .ok_or_else(|| "bencode length overflow".to_string())?;
+                if end > self.buf.len() {
+                    return Err("bencode string out of bounds".to_string());
+                }
+                let out = &self.buf[self.pos..end];
+                self.pos = end;
+                return Ok(out);
+            }
+            if !b.is_ascii_digit() {
+                return Err("invalid bencode string length".to_string());
+            }
+            self.pos += 1;
+        }
+        Err("unterminated bencode string length".to_string())
+    }
+
+    pub fn read_string(&mut self) -> Result<String, String> {
+        let bytes = self.read_bytes()?;
+        String::from_utf8(bytes.to_vec()).map_err(|e| e.to_string())
+    }
+
+    pub fn skip_value(&mut self) -> Result<(), String> {
+        self.skip_depth(0)
+    }
+
+    fn skip_depth(&mut self, depth: usize) -> Result<(), String> {
+        if depth > 64 {
+            return Err("bencode nesting too deep".to_string());
+        }
+        match self.peek() {
+            Some(b'i') => {
+                self.read_int()?;
+                Ok(())
+            }
+            Some(b'l') => {
+                self.pos += 1;
+                while self.peek() != Some(b'e') {
+                    if self.peek().is_none() {
+                        return Err("unterminated bencode list".to_string());
                     }
-                    *index += 1;
-                    return Ok(());
+                    self.skip_depth(depth + 1)?;
                 }
-                if !(b == b'-' || b.is_ascii_digit()) {
-                    return Err("invalid bencode integer".to_string());
-                }
-                *index += 1;
+                self.pos += 1;
+                Ok(())
             }
-            Err("unterminated bencode integer".to_string())
-        }
-        b'l' => {
-            *index += 1;
-            while bytes.get(*index) != Some(&b'e') {
-                if *index >= bytes.len() {
-                    return Err("unterminated bencode list".to_string());
+            Some(b'd') => {
+                self.pos += 1;
+                while self.peek() != Some(b'e') {
+                    if self.peek().is_none() {
+                        return Err("unterminated bencode dict".to_string());
+                    }
+                    self.read_bytes()?;
+                    self.skip_depth(depth + 1)?;
                 }
-                scan_value(bytes, index, depth + 1)?;
+                self.pos += 1;
+                Ok(())
             }
-            *index += 1;
-            Ok(())
-        }
-        b'd' => {
-            *index += 1;
-            while bytes.get(*index) != Some(&b'e') {
-                if *index >= bytes.len() {
-                    return Err("unterminated bencode dict".to_string());
-                }
-                scan_bytes(bytes, index)?;
-                scan_value(bytes, index, depth + 1)?;
+            Some(b'0'..=b'9') => {
+                self.read_bytes()?;
+                Ok(())
             }
-            *index += 1;
-            Ok(())
+            Some(other) => Err(format!("invalid bencode token: {other}")),
+            None => Err("unexpected end of bencode input".to_string()),
         }
-        b'0'..=b'9' => scan_bytes(bytes, index),
-        _ => Err(format!("invalid bencode token: {first}")),
     }
 }
 
-fn scan_bytes(bytes: &[u8], index: &mut usize) -> Result<(), String> {
-    let start = *index;
-    while let Some(&b) = bytes.get(*index) {
-        if b == b':' {
-            let len_str = std::str::from_utf8(&bytes[start..*index]).map_err(|e| e.to_string())?;
-            let len: usize = len_str
-                .parse()
-                .map_err(|e: std::num::ParseIntError| e.to_string())?;
-            *index += 1;
-            let end = index
-                .checked_add(len)
-                .ok_or_else(|| "bencode length overflow".to_string())?;
-            if end > bytes.len() {
-                return Err("bencode string out of bounds".to_string());
-            }
-            *index = end;
-            return Ok(());
-        }
-        if !b.is_ascii_digit() {
-            return Err("invalid bencode string length".to_string());
-        }
-        *index += 1;
-    }
-    Err("unterminated bencode string length".to_string())
+pub fn prefix_len(bytes: &[u8]) -> Result<usize, String> {
+    let mut cursor = Bencode::new(bytes);
+    cursor.skip_value()?;
+    Ok(cursor.position())
 }
 
 #[cfg(test)]
@@ -100,5 +152,21 @@ mod tests {
             assert_eq!(prefix_len(input).unwrap(), *expected, "input={input:?}");
         }
         assert!(prefix_len(b"d3:foo").is_err());
+    }
+
+    #[test]
+    fn cursor_reads_borrowed_bytes_and_ints() {
+        let input = b"d1:ai42e1:b3:xyz1:c7:payload";
+        let mut c = Bencode::new(input);
+        assert_eq!(c.peek(), Some(b'd'));
+        c.expect(b'd').unwrap();
+        assert_eq!(c.read_bytes().unwrap(), b"a");
+        assert_eq!(c.read_int().unwrap(), 42);
+        assert_eq!(c.read_bytes().unwrap(), b"b");
+        assert_eq!(c.read_bytes().unwrap(), b"xyz");
+        assert_eq!(c.read_bytes().unwrap(), b"c");
+        let payload = c.read_bytes().unwrap();
+        assert_eq!(payload, b"payload");
+        assert_eq!(payload.as_ptr(), input[21..].as_ptr());
     }
 }
