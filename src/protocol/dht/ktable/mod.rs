@@ -6,7 +6,7 @@ use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, SocketAddr};
 use std::time::{Duration, SystemTime};
 
-const NODES_K: usize = 640;
+const NODES_K: usize = 1280;
 const HASHES_K: usize = 80;
 const MAX_PEERS_PER_HASH: usize = 100;
 const HASH_TTL: Duration = Duration::from_secs(30 * 60);
@@ -66,6 +66,9 @@ struct Node {
     id: Id,
     addr: SocketAddr,
     last_responded_at: SystemTime,
+    last_sampled_at: SystemTime,
+    last_new_hash_at: SystemTime,
+    no_new_samples: u32,
     drop_reason: Option<String>,
     bep51_support: ProtocolSupport,
     sampled_num: usize,
@@ -80,6 +83,9 @@ impl Node {
             id,
             addr,
             last_responded_at: UNKNOWN_TIME,
+            last_sampled_at: UNKNOWN_TIME,
+            last_new_hash_at: UNKNOWN_TIME,
+            no_new_samples: 0,
             drop_reason: None,
             bep51_support: ProtocolSupport::Unknown,
             sampled_num: 0,
@@ -108,13 +114,24 @@ impl Node {
                 self.last_discovered_num = discovered_num;
                 self.total_num += total_num;
                 let now = SystemTime::now();
+                self.last_sampled_at = now;
                 if discovered_num == 0 {
+                    self.no_new_samples = self.no_new_samples.saturating_add(1);
+                    let shift = self.no_new_samples.saturating_sub(1).min(4);
+                    let backoff_secs = 300u64
+                        .saturating_mul(1u64 << shift)
+                        .min(6 * 60 * 60);
+                    let floor = now + Duration::from_secs(backoff_secs);
+                    if next_sample_time < floor {
+                        next_sample_time = floor;
+                    }
+                } else {
+                    self.no_new_samples = 0;
+                    self.last_new_hash_at = now;
                     let floor = now + Duration::from_secs(60);
                     if next_sample_time < floor {
                         next_sample_time = floor;
                     }
-                } else if next_sample_time < now {
-                    next_sample_time = now + Duration::from_secs(10);
                 }
                 self.next_sample_at = next_sample_time;
             }
@@ -399,15 +416,23 @@ impl KTable {
     }
 
     pub fn get_nodes_for_sample_info_hashes(&self, n: usize) -> Vec<NodeSnapshot> {
+        if n == 0 {
+            return Vec::new();
+        }
         let inner = self.read();
         let now = SystemTime::now();
-        inner
+        let mut candidates: Vec<NodeSnapshot> = inner
             .nodes
             .values()
             .filter(|node| node.snapshot().is_sample_info_hashes_candidate(now))
-            .take(n)
             .map(Node::snapshot)
-            .collect()
+            .collect();
+        if candidates.len() > n {
+            candidates.select_nth_unstable_by_key(n - 1, |node| node.next_sample_at);
+            candidates.truncate(n);
+        }
+        candidates.sort_by_key(|node| node.next_sample_at);
+        candidates
     }
 
     pub fn filter_known_addrs(&self, addrs: &[IpAddr]) -> Vec<IpAddr> {

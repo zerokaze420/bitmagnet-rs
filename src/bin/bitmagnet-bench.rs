@@ -599,6 +599,8 @@ async fn run_crawl(args: CrawlArgs) -> Result<(), String> {
                         "interval_meta_bytes_per_sec": d_m as f64 / dt,
                         "total_torrents": total_torrents,
                         "rss_mib": self_rss_mib(),
+                        "ktable_nodes": ktable.node_count(),
+                        "ktable_hashes": ktable.hash_count(),
                         "crawl_stats": counters.snapshot(),
                         "socket_stats": socket_snapshot(),
                     });

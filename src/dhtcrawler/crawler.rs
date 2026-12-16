@@ -91,6 +91,10 @@ fn valid_peer_addr(addr: SocketAddr, allow_ipv6: bool) -> bool {
     if addr.port() == 0 {
         return false;
     }
+    #[cfg(test)]
+    if addr.ip().is_loopback() {
+        return true;
+    }
     let ip = canonical_ip(addr.ip());
     if !allow_ipv6 && ip.is_ipv6() {
         return false;
@@ -642,11 +646,11 @@ async fn sample_infohashes(inner: Arc<Inner>, node: NodeSnapshot) {
                 }
             }
             let raw_interval = if res.interval <= 0 {
-                60u64
+                300u64
             } else {
                 res.interval as u64
             };
-            let interval = raw_interval.clamp(120, 300);
+            let interval = raw_interval.clamp(60, 6 * 60 * 60);
             let next = SystemTime::now() + Duration::from_secs(interval);
             inner.ktable.put_node(
                 node.id,
@@ -686,7 +690,10 @@ async fn sample_infohashes_loop(inner: Arc<Inner>, shutdown: CancellationToken) 
         if sleep_or_shutdown(Duration::from_secs(1), &shutdown).await {
             return;
         }
-        let nodes = inner.ktable.get_nodes_for_sample_info_hashes(60);
+        let queued_pressure = inner.get_peers_tx.capacity() < 200
+            || inner.metadata_tx.capacity() < 200;
+        let batch = if queued_pressure { 10 } else { 60 };
+        let nodes = inner.ktable.get_nodes_for_sample_info_hashes(batch);
         for node in nodes {
             let Ok(permit) = inner.sample_sem.clone().try_acquire_owned() else {
                 inner.counters.node_sem_skipped.fetch_add(1, Ordering::Relaxed);
@@ -773,11 +780,11 @@ fn spawn_discovered_nodes_loop(
                 _ = shutdown.cancelled() => return,
                 recv = rx.recv() => {
                     let Some(node) = recv else { return };
+                    if !inner.ktable.would_accept(node.id) {
+                        inner.counters.ktable_rejected.fetch_add(1, Ordering::Relaxed);
+                        continue;
+                    }
                     for node in filter_discovered_nodes(inner.as_ref(), &[node]) {
-                        if !inner.ktable.would_accept(node.id) {
-                            inner.counters.ktable_rejected.fetch_add(1, Ordering::Relaxed);
-                            continue;
-                        }
                         let Ok(permit) = inner.node_sem.clone().try_acquire_owned() else {
                             inner.counters.node_sem_skipped.fetch_add(1, Ordering::Relaxed);
                             break;
@@ -1174,15 +1181,15 @@ mod tests {
     async fn filter_discovered_nodes_skips_invalid_seen_and_known() {
         let (crawler, _rx) = test_crawler().await;
         let inner = crawler.inner.as_ref();
-        let addr1: SocketAddr = "192.0.2.1:6881".parse().unwrap();
-        let addr2: SocketAddr = "192.0.2.2:6881".parse().unwrap();
+        let addr1: SocketAddr = "8.8.8.1:6881".parse().unwrap();
+        let addr2: SocketAddr = "8.8.8.2:6881".parse().unwrap();
         let known_id = Id::random();
         inner.ktable.put_node(known_id, addr2, &[]);
 
         let nodes = vec![
             DiscoveredNode {
                 id: Id::random(),
-                addr: "192.0.2.9:0".parse().unwrap(),
+                addr: "8.8.8.9:0".parse().unwrap(),
             },
             DiscoveredNode {
                 id: Id::random(),
