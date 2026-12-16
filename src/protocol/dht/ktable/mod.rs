@@ -6,7 +6,7 @@ use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, SocketAddr};
 use std::time::{Duration, SystemTime};
 
-const NODES_K: usize = 80;
+const NODES_K: usize = 640;
 const HASHES_K: usize = 80;
 const MAX_PEERS_PER_HASH: usize = 100;
 const HASH_TTL: Duration = Duration::from_secs(30 * 60);
@@ -38,7 +38,7 @@ impl NodeSnapshot {
             && self.next_sample_at <= now
             && now
                 .duration_since(self.last_responded_at)
-                .map(|d| d >= Duration::from_secs(5))
+                .map(|d| d >= Duration::from_secs(1))
                 .unwrap_or(false)
     }
 }
@@ -107,12 +107,14 @@ impl Node {
                 self.sampled_num += discovered_num;
                 self.last_discovered_num = discovered_num;
                 self.total_num += total_num;
+                let now = SystemTime::now();
                 if discovered_num == 0 {
-                    let now = SystemTime::now();
-                    if next_sample_time < now {
-                        next_sample_time = now;
+                    let floor = now + Duration::from_secs(60);
+                    if next_sample_time < floor {
+                        next_sample_time = floor;
                     }
-                    next_sample_time += Duration::from_secs(5 * 60);
+                } else if next_sample_time < now {
+                    next_sample_time = now + Duration::from_secs(10);
                 }
                 self.next_sample_at = next_sample_time;
             }
@@ -253,6 +255,14 @@ impl KTable {
         self.read().origin
     }
 
+    pub fn node_count(&self) -> usize {
+        self.read().nodes.len()
+    }
+
+    pub fn hash_count(&self) -> usize {
+        self.read().hashes.len()
+    }
+
     fn read(&self) -> RwLockReadGuard<'_, Inner> {
         self.inner.read()
     }
@@ -261,9 +271,20 @@ impl KTable {
         self.inner.write()
     }
 
+    pub fn would_accept(&self, id: Id) -> bool {
+        let inner = self.read();
+        inner.nodes_btree.can_put(&id.0)
+    }
+
     pub fn put_node(&self, id: Id, addr: SocketAddr, options: &[NodeOption]) -> btree::PutResult {
         let addr = SocketAddr::new(canonical_ip(addr.ip()), addr.port());
         let mut inner = self.write();
+        let ip = canonical_ip(addr.ip());
+        if let Some(existing_id) = inner.reverse.get(&ip).and_then(|info| info.peer_id) {
+            if existing_id != id && !existing_id.is_zero() && inner.nodes.contains_key(&existing_id) {
+                return btree::PutResult::Rejected;
+            }
+        }
         let result = inner.nodes_btree.put(id.0);
         match result {
             btree::PutResult::Accepted => {

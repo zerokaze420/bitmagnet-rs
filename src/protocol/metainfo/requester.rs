@@ -38,6 +38,7 @@ pub struct Response {
     pub peer_id: Id,
     pub peer_extension_bits: [u8; 8],
     pub info: super::Info,
+    pub metadata_size: usize,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -48,6 +49,8 @@ pub enum RequesterError {
     Io(#[from] std::io::Error),
     #[error("request timed out")]
     Timeout,
+    #[error("metadata concurrency busy")]
+    Busy,
     #[error("invalid handshake response received")]
     InvalidHandshake,
     #[error("peer does not support the extension protocol")]
@@ -115,7 +118,7 @@ impl MetadataRequester {
         let addr = canonical_peer_addr(addr);
         let permit = tokio::time::timeout(self.timeout, self.semaphore.acquire())
             .await
-            .map_err(|_| RequesterError::Timeout)?
+            .map_err(|_| RequesterError::Busy)?
             .map_err(|_| RequesterError::Timeout)?;
         let result = tokio::time::timeout(self.timeout, self.request_inner(info_hash, addr))
             .await
@@ -135,11 +138,13 @@ impl MetadataRequester {
         let (metadata_size, ut_metadata) = ex_handshake(&mut stream).await?;
         request_all_pieces(&mut stream, metadata_size, ut_metadata).await?;
         let pieces = read_all_pieces(&mut stream, metadata_size).await?;
+        let metadata_size = pieces.len();
         let info = parse_meta_info_bytes(info_hash, &pieces)?;
         Ok(Response {
             peer_id: hs_info.peer_id,
             peer_extension_bits: hs_info.peer_extension_bits,
             info,
+            metadata_size,
         })
     }
 }
@@ -156,7 +161,7 @@ fn canonical_peer_addr(addr: SocketAddr) -> SocketAddr {
 }
 
 async fn connect_peer(addr: SocketAddr) -> Result<TcpStream, RequesterError> {
-    let conn = tokio::time::timeout(Duration::from_secs(3), TcpStream::connect(addr))
+    let conn = tokio::time::timeout(Duration::from_millis(800), TcpStream::connect(addr))
         .await
         .map_err(|_| RequesterError::Timeout)??;
     let _ = conn.set_nodelay(true);

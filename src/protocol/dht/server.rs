@@ -54,6 +54,33 @@ pub enum ClientError {
     NotStarted,
 }
 
+#[cfg(target_os = "linux")]
+fn boost_udp_socket(socket: &UdpSocket) {
+    use std::os::unix::io::AsRawFd;
+    const SOL_SOCKET: i32 = 1;
+    const SO_SNDBUF: i32 = 7;
+    const SO_RCVBUF: i32 = 8;
+    extern "C" {
+        fn setsockopt(
+            sockfd: i32,
+            level: i32,
+            optname: i32,
+            optval: *const u8,
+            optlen: u32,
+        ) -> i32;
+    }
+    let size: i32 = 8 * 1024 * 1024;
+    let val = (&size as *const i32) as *const u8;
+    let fd = socket.as_raw_fd();
+    unsafe {
+        let _ = setsockopt(fd, SOL_SOCKET, SO_RCVBUF, val, 4);
+        let _ = setsockopt(fd, SOL_SOCKET, SO_SNDBUF, val, 4);
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn boost_udp_socket(_socket: &UdpSocket) {}
+
 pub fn canonical_socket_addr(addr: SocketAddr) -> SocketAddr {
     let ip = match addr.ip() {
         IpAddr::V4(v4) => IpAddr::V4(v4),
@@ -82,6 +109,7 @@ pub struct DhtServer {
 impl DhtServer {
     pub async fn bind(config: &ServerConfig, responder: Arc<Responder>) -> std::io::Result<Self> {
         let socket = UdpSocket::bind(config.addr).await?;
+        boost_udp_socket(&socket);
         Ok(Self {
             inner: Arc::new(Inner {
                 socket: Arc::new(socket),

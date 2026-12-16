@@ -8,10 +8,11 @@ use crate::protocol::dht::responder::Responder;
 use crate::protocol::dht::server::{ClientError, DhtServer};
 use crate::protocol::id::Id;
 use crate::protocol::metainfo::banning;
-use crate::protocol::metainfo::requester::{MetadataRequester, RequesterConfig};
+use crate::protocol::metainfo::requester::{MetadataRequester, RequesterConfig, RequesterError};
 use crate::protocol::metainfo::Info;
 use std::collections::HashSet;
 use std::net::{IpAddr, SocketAddr};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, SystemTime};
 use tokio::sync::{mpsc, Semaphore};
@@ -30,6 +31,8 @@ struct HashRequest {
     info_hash: Id,
     node: Option<SocketAddr>,
     direct_peer: Option<SocketAddr>,
+    depth: u8,
+    retries: u8,
 }
 
 #[derive(Clone, Debug)]
@@ -37,6 +40,8 @@ struct MetadataRequest {
     info_hash: Id,
     node: Option<SocketAddr>,
     peers: Vec<SocketAddr>,
+    alt_nodes: Vec<SocketAddr>,
+    retries: u8,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -49,12 +54,192 @@ pub struct ScrapeStats {
 pub struct DiscoveredTorrent {
     pub info_hash: Id,
     pub meta_info: Info,
+    pub metadata_size: usize,
     pub node: Option<SocketAddr>,
     pub scrape: Option<ScrapeStats>,
 }
 
+fn is_public_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => {
+            let o = v4.octets();
+            !(o[0] == 0
+                || o[0] == 10
+                || o[0] == 127
+                || o[0] >= 224
+                || (o[0] == 100 && (o[1] & 0xc0) == 64)
+                || (o[0] == 169 && o[1] == 254)
+                || (o[0] == 172 && (o[1] & 0xf0) == 16)
+                || (o[0] == 192 && o[1] == 168)
+                || (o[0] == 192 && o[1] == 0 && o[2] == 2)
+                || (o[0] == 198 && (o[1] == 18 || o[1] == 19))
+                || (o[0] == 198 && o[1] == 51 && o[2] == 100)
+                || (o[0] == 203 && o[1] == 0 && o[2] == 113))
+        }
+        IpAddr::V6(v6) => {
+            let seg = v6.segments();
+            !(v6.is_loopback()
+                || v6.is_unspecified()
+                || v6.is_multicast()
+                || (seg[0] & 0xfe00) == 0xfc00
+                || (seg[0] & 0xffc0) == 0xfe80)
+        }
+    }
+}
+
+fn valid_peer_addr(addr: SocketAddr, allow_ipv6: bool) -> bool {
+    if addr.port() == 0 {
+        return false;
+    }
+    let ip = canonical_ip(addr.ip());
+    if !allow_ipv6 && ip.is_ipv6() {
+        return false;
+    }
+    is_public_ip(ip)
+}
+
+#[derive(Default)]
+pub struct CrawlerCounters {
+    node_sem_skipped: AtomicU64,
+    ktable_rejected: AtomicU64,
+    ping_ok: AtomicU64,
+    ping_fail: AtomicU64,
+    find_node_ok: AtomicU64,
+    find_node_fail: AtomicU64,
+    find_node_new_nodes: AtomicU64,
+    sample_ok: AtomicU64,
+    sample_fail: AtomicU64,
+    sample_samples: AtomicU64,
+    sample_hashes_new: AtomicU64,
+    sample_hashes_ignored: AtomicU64,
+    get_peers_ok: AtomicU64,
+    get_peers_empty: AtomicU64,
+    get_peers_with_values: AtomicU64,
+    get_peers_fail: AtomicU64,
+    get_peers_values: AtomicU64,
+    metadata_processed: AtomicU64,
+    metadata_success: AtomicU64,
+    metadata_failed: AtomicU64,
+    metadata_no_peers: AtomicU64,
+    metadata_banned: AtomicU64,
+    metadata_budget_timeout: AtomicU64,
+    metadata_all_peers_failed: AtomicU64,
+    peer_timeout: AtomicU64,
+    peer_busy: AtomicU64,
+    peer_io: AtomicU64,
+    peer_no_extension: AtomicU64,
+    peer_handshake: AtomicU64,
+    peer_rejected: AtomicU64,
+    peer_metadata_error: AtomicU64,
+    peer_other_error: AtomicU64,
+    hash_queue_dropped: AtomicU64,
+    values_filtered: AtomicU64,
+    get_peers_with_values_depth0: AtomicU64,
+    get_peers_with_values_depth1: AtomicU64,
+    get_peers_fail_fallback: AtomicU64,
+    metadata_peers_filtered: AtomicU64,
+    metadata_retries_sent: AtomicU64,
+    metadata_retry_success: AtomicU64,
+    metadata_duplicate_skipped: AtomicU64,
+}
+
+#[derive(Clone, Debug, Default, serde::Serialize)]
+pub struct CrawlerStats {
+    pub node_sem_skipped: u64,
+    pub ktable_rejected: u64,
+    pub ping_ok: u64,
+    pub ping_fail: u64,
+    pub find_node_ok: u64,
+    pub find_node_fail: u64,
+    pub find_node_new_nodes: u64,
+    pub sample_ok: u64,
+    pub sample_fail: u64,
+    pub sample_samples: u64,
+    pub sample_hashes_new: u64,
+    pub sample_hashes_ignored: u64,
+    pub get_peers_ok: u64,
+    pub get_peers_empty: u64,
+    pub get_peers_with_values: u64,
+    pub get_peers_fail: u64,
+    pub get_peers_values: u64,
+    pub metadata_processed: u64,
+    pub metadata_success: u64,
+    pub metadata_failed: u64,
+    pub metadata_no_peers: u64,
+    pub metadata_banned: u64,
+    pub metadata_budget_timeout: u64,
+    pub metadata_all_peers_failed: u64,
+    pub peer_timeout: u64,
+    pub peer_busy: u64,
+    pub peer_io: u64,
+    pub peer_no_extension: u64,
+    pub peer_handshake: u64,
+    pub peer_rejected: u64,
+    pub peer_metadata_error: u64,
+    pub peer_other_error: u64,
+    pub hash_queue_dropped: u64,
+    pub values_filtered: u64,
+    pub get_peers_with_values_depth0: u64,
+    pub get_peers_with_values_depth1: u64,
+    pub get_peers_fail_fallback: u64,
+    pub metadata_peers_filtered: u64,
+    pub metadata_retries_sent: u64,
+    pub metadata_retry_success: u64,
+    pub metadata_duplicate_skipped: u64,
+}
+
+impl CrawlerCounters {
+    pub fn snapshot(&self) -> CrawlerStats {
+        let get = |a: &AtomicU64| a.load(Ordering::Relaxed);
+        CrawlerStats {
+            node_sem_skipped: get(&self.node_sem_skipped),
+            ktable_rejected: get(&self.ktable_rejected),
+            ping_ok: get(&self.ping_ok),
+            ping_fail: get(&self.ping_fail),
+            find_node_ok: get(&self.find_node_ok),
+            find_node_fail: get(&self.find_node_fail),
+            find_node_new_nodes: get(&self.find_node_new_nodes),
+            sample_ok: get(&self.sample_ok),
+            sample_fail: get(&self.sample_fail),
+            sample_samples: get(&self.sample_samples),
+            sample_hashes_new: get(&self.sample_hashes_new),
+            sample_hashes_ignored: get(&self.sample_hashes_ignored),
+            get_peers_ok: get(&self.get_peers_ok),
+            get_peers_empty: get(&self.get_peers_empty),
+            get_peers_with_values: get(&self.get_peers_with_values),
+            get_peers_fail: get(&self.get_peers_fail),
+            get_peers_values: get(&self.get_peers_values),
+            metadata_processed: get(&self.metadata_processed),
+            metadata_success: get(&self.metadata_success),
+            metadata_failed: get(&self.metadata_failed),
+            metadata_no_peers: get(&self.metadata_no_peers),
+            metadata_banned: get(&self.metadata_banned),
+            metadata_budget_timeout: get(&self.metadata_budget_timeout),
+            metadata_all_peers_failed: get(&self.metadata_all_peers_failed),
+            peer_timeout: get(&self.peer_timeout),
+            peer_busy: get(&self.peer_busy),
+            peer_io: get(&self.peer_io),
+            peer_no_extension: get(&self.peer_no_extension),
+            peer_handshake: get(&self.peer_handshake),
+            peer_rejected: get(&self.peer_rejected),
+            peer_metadata_error: get(&self.peer_metadata_error),
+            peer_other_error: get(&self.peer_other_error),
+            hash_queue_dropped: get(&self.hash_queue_dropped),
+            values_filtered: get(&self.values_filtered),
+            get_peers_with_values_depth0: get(&self.get_peers_with_values_depth0),
+            get_peers_with_values_depth1: get(&self.get_peers_with_values_depth1),
+            get_peers_fail_fallback: get(&self.get_peers_fail_fallback),
+            metadata_peers_filtered: get(&self.metadata_peers_filtered),
+            metadata_retries_sent: get(&self.metadata_retries_sent),
+            metadata_retry_success: get(&self.metadata_retry_success),
+            metadata_duplicate_skipped: get(&self.metadata_duplicate_skipped),
+        }
+    }
+}
+
 struct Inner {
     config: CrawlerConfig,
+    counters: Arc<CrawlerCounters>,
     ktable: Arc<KTable>,
     server: DhtServer,
     client: DhtClient,
@@ -63,11 +248,13 @@ struct Inner {
     seen_nodes: SeenNodesFilter,
     failed_peers: FailedPeersCache,
     ignore_hashes: IgnoreHashes,
+    metadata_seen: dashmap::DashMap<Id, ()>,
     output_tx: mpsc::Sender<DiscoveredTorrent>,
     discovered_tx: mpsc::Sender<DiscoveredNode>,
     get_peers_tx: mpsc::Sender<HashRequest>,
     metadata_tx: mpsc::Sender<MetadataRequest>,
     node_sem: Arc<Semaphore>,
+    sample_sem: Arc<Semaphore>,
     sought_node_id: RwLock<Id>,
 }
 
@@ -91,16 +278,17 @@ impl Crawler {
         let scaling = config.scaling_factor.max(1);
         let requester = MetadataRequester::new(RequesterConfig {
             request_timeout: config.metadata_requester_timeout,
-            max_concurrent_requests: (8 * scaling).clamp(16, 96),
+            max_concurrent_requests: (85 * scaling).clamp(64, 850),
         });
 
         let (output_tx, output_rx) = mpsc::channel(1000);
         let (discovered_tx, discovered_rx) = mpsc::channel(100 * scaling);
-        let (get_peers_tx, get_peers_rx) = mpsc::channel(10 * scaling);
-        let (metadata_tx, metadata_rx) = mpsc::channel(10 * scaling);
+        let (get_peers_tx, get_peers_rx) = mpsc::channel(200 * scaling);
+        let (metadata_tx, metadata_rx) = mpsc::channel(200 * scaling);
 
         let inner = Arc::new(Inner {
             config: config.clone(),
+            counters: Arc::new(CrawlerCounters::default()),
             ktable,
             server,
             client,
@@ -109,11 +297,13 @@ impl Crawler {
             seen_nodes: SeenNodesFilter::new_default(),
             failed_peers: FailedPeersCache::new_default(),
             ignore_hashes: IgnoreHashes::new_default(),
+            metadata_seen: dashmap::DashMap::new(),
             output_tx,
             discovered_tx,
             get_peers_tx,
             metadata_tx,
-            node_sem: Arc::new(Semaphore::new(10 * scaling)),
+            node_sem: Arc::new(Semaphore::new((20 * scaling).clamp(32, 200))),
+            sample_sem: Arc::new(Semaphore::new((20 * scaling).clamp(32, 200))),
             sought_node_id: RwLock::new(Id::random()),
         });
 
@@ -134,6 +324,10 @@ impl Crawler {
 
     pub fn ktable(&self) -> Arc<KTable> {
         Arc::clone(&self.inner.ktable)
+    }
+
+    pub fn counters(&self) -> Arc<CrawlerCounters> {
+        Arc::clone(&self.inner.counters)
     }
 
     pub fn server(&self) -> DhtServer {
@@ -231,7 +425,9 @@ impl Inner {
     }
 
     async fn send_hash(&self, req: HashRequest) {
-        let _ = self.get_peers_tx.send(req).await;
+        if self.get_peers_tx.try_send(req).is_err() {
+            self.counters.hash_queue_dropped.fetch_add(1, Ordering::Relaxed);
+        }
     }
 
     async fn send_metadata_request(&self, req: MetadataRequest) {
@@ -315,6 +511,7 @@ async fn bootstrap_loop(inner: Arc<Inner>, shutdown: CancellationToken) {
             };
             for addr in addrs {
                 let Ok(permit) = inner.node_sem.clone().try_acquire_owned() else {
+                    inner.counters.node_sem_skipped.fetch_add(1, Ordering::Relaxed);
                     break;
                 };
                 let inner_clone = Arc::clone(&inner);
@@ -344,11 +541,13 @@ async fn ping_node(inner: Arc<Inner>, id: Id, addr: SocketAddr) {
     };
     match result {
         Ok(()) => {
+            inner.counters.ping_ok.fetch_add(1, Ordering::Relaxed);
             inner
                 .ktable
                 .put_node(node_id, addr, &[NodeOption::Responded]);
         }
         Err(reason) => {
+            inner.counters.ping_fail.fetch_add(1, Ordering::Relaxed);
             debug!(node_id = %node_id, %addr, %reason, "ping failed");
             if !id.is_zero() {
                 inner.ktable.drop_node(id);
@@ -363,6 +562,11 @@ async fn find_node(inner: Arc<Inner>, node: NodeSnapshot) {
     let target = inner.current_sought_id();
     match inner.client.find_node(node.addr, target).await {
         Ok(res) => {
+            inner.counters.find_node_ok.fetch_add(1, Ordering::Relaxed);
+            inner
+                .counters
+                .find_node_new_nodes
+                .fetch_add(res.nodes.len() as u64, Ordering::Relaxed);
             inner
                 .ktable
                 .put_node(node.id, node.addr, &[NodeOption::Responded]);
@@ -371,6 +575,7 @@ async fn find_node(inner: Arc<Inner>, node: NodeSnapshot) {
                 .await;
         }
         Err(err) => {
+            inner.counters.find_node_fail.fetch_add(1, Ordering::Relaxed);
             debug!(node_id = %node.id, addr = %node.addr, error = %err, "find_node failed");
             inner.ktable.drop_node(node.id);
         }
@@ -383,11 +588,12 @@ async fn find_node_loop(inner: Arc<Inner>, shutdown: CancellationToken) {
             return;
         }
         let cutoff = SystemTime::now()
-            .checked_sub(Duration::from_secs(5))
+            .checked_sub(Duration::from_secs(1))
             .unwrap_or(SystemTime::UNIX_EPOCH);
-        let nodes = inner.ktable.get_oldest_nodes(cutoff, 10);
+        let nodes = inner.ktable.get_oldest_nodes(cutoff, 20);
         for node in nodes {
             let Ok(permit) = inner.node_sem.clone().try_acquire_owned() else {
+                inner.counters.node_sem_skipped.fetch_add(1, Ordering::Relaxed);
                 break;
             };
             let inner = Arc::clone(&inner);
@@ -406,24 +612,41 @@ async fn sample_infohashes(inner: Arc<Inner>, node: NodeSnapshot) {
     let target = inner.current_sought_id();
     match inner.client.sample_infohashes(node.addr, target).await {
         Ok(res) => {
+            inner.counters.sample_ok.fetch_add(1, Ordering::Relaxed);
+            inner
+                .counters
+                .sample_samples
+                .fetch_add(res.samples.len() as u64, Ordering::Relaxed);
             let mut discovered_count = 0usize;
             for sample in &res.samples {
                 if !inner.ignore_hashes.test_and_add(*sample) {
                     discovered_count += 1;
                     inner
+                        .counters
+                        .sample_hashes_new
+                        .fetch_add(1, Ordering::Relaxed);
+                    inner
                         .send_hash(HashRequest {
                             info_hash: *sample,
                             node: Some(node.addr),
                             direct_peer: None,
+                            depth: 0,
+                            retries: 0,
                         })
                         .await;
+                } else {
+                    inner
+                        .counters
+                        .sample_hashes_ignored
+                        .fetch_add(1, Ordering::Relaxed);
                 }
             }
-            let mut interval = res.interval;
-            if discovered_count > 0 && interval > 300 {
-                interval = 60;
-            }
-            let interval = interval.max(0) as u64;
+            let raw_interval = if res.interval <= 0 {
+                60u64
+            } else {
+                res.interval as u64
+            };
+            let interval = raw_interval.clamp(120, 300);
             let next = SystemTime::now() + Duration::from_secs(interval);
             inner.ktable.put_node(
                 node.id,
@@ -443,6 +666,7 @@ async fn sample_infohashes(inner: Arc<Inner>, node: NodeSnapshot) {
                 .await;
         }
         Err(ClientError::Krpc(_)) => {
+            inner.counters.sample_fail.fetch_add(1, Ordering::Relaxed);
             inner.ktable.put_node(
                 node.id,
                 node.addr,
@@ -450,6 +674,7 @@ async fn sample_infohashes(inner: Arc<Inner>, node: NodeSnapshot) {
             );
         }
         Err(err) => {
+            inner.counters.sample_fail.fetch_add(1, Ordering::Relaxed);
             debug!(node_id = %node.id, addr = %node.addr, error = %err, "sample_infohashes failed");
             inner.ktable.drop_node(node.id);
         }
@@ -463,7 +688,8 @@ async fn sample_infohashes_loop(inner: Arc<Inner>, shutdown: CancellationToken) 
         }
         let nodes = inner.ktable.get_nodes_for_sample_info_hashes(60);
         for node in nodes {
-            let Ok(permit) = inner.node_sem.clone().try_acquire_owned() else {
+            let Ok(permit) = inner.sample_sem.clone().try_acquire_owned() else {
+                inner.counters.node_sem_skipped.fetch_add(1, Ordering::Relaxed);
                 break;
             };
             let inner = Arc::clone(&inner);
@@ -486,6 +712,7 @@ async fn old_nodes_ping_loop(inner: Arc<Inner>, shutdown: CancellationToken) {
         let nodes = inner.ktable.get_oldest_nodes(cutoff, 0);
         for node in nodes {
             let Ok(permit) = inner.node_sem.clone().try_acquire_owned() else {
+                inner.counters.node_sem_skipped.fetch_add(1, Ordering::Relaxed);
                 break;
             };
             let inner = Arc::clone(&inner);
@@ -506,6 +733,9 @@ fn filter_discovered_nodes(inner: &Inner, nodes: &[DiscoveredNode]) -> Vec<Disco
         }
         let ip = canonical_ip(node.addr.ip());
         if !inner.config.allow_ipv6 && matches!(ip, IpAddr::V6(_)) {
+            continue;
+        }
+        if !is_public_ip(ip) {
             continue;
         }
         if node_by_addr.contains_key(&ip) {
@@ -544,7 +774,12 @@ fn spawn_discovered_nodes_loop(
                 recv = rx.recv() => {
                     let Some(node) = recv else { return };
                     for node in filter_discovered_nodes(inner.as_ref(), &[node]) {
+                        if !inner.ktable.would_accept(node.id) {
+                            inner.counters.ktable_rejected.fetch_add(1, Ordering::Relaxed);
+                            continue;
+                        }
                         let Ok(permit) = inner.node_sem.clone().try_acquire_owned() else {
+                            inner.counters.node_sem_skipped.fetch_add(1, Ordering::Relaxed);
                             break;
                         };
                         let inner = Arc::clone(&inner);
@@ -567,6 +802,8 @@ async fn get_peers_request(inner: Arc<Inner>, req: HashRequest) {
                     info_hash: req.info_hash,
                     node: None,
                     peers: vec![peer],
+                    alt_nodes: Vec::new(),
+                    retries: req.retries,
                 })
                 .await;
         }
@@ -574,26 +811,97 @@ async fn get_peers_request(inner: Arc<Inner>, req: HashRequest) {
     };
     match inner.client.get_peers(node_addr, req.info_hash).await {
         Ok(res) => {
+            inner.counters.get_peers_ok.fetch_add(1, Ordering::Relaxed);
             inner
                 .ktable
                 .put_node(res.id, node_addr, &[NodeOption::Responded]);
+            let res_nodes = res.nodes;
             inner
-                .send_discovered_nodes(res.nodes.into_iter().map(|n| (n.id, n.addr)))
+                .send_discovered_nodes(res_nodes.clone().into_iter().map(|n| (n.id, n.addr)))
                 .await;
-            if res.values.is_empty() {
+            let raw_values = res.values;
+            let values: Vec<SocketAddr> = raw_values
+                .iter()
+                .copied()
+                .filter(|p| valid_peer_addr(*p, inner.config.allow_ipv6))
+                .collect();
+            if values.len() < raw_values.len() {
+                inner
+                    .counters
+                    .values_filtered
+                    .fetch_add((raw_values.len() - values.len()) as u64, Ordering::Relaxed);
+            }
+            if values.is_empty() {
+                inner.counters.get_peers_empty.fetch_add(1, Ordering::Relaxed);
+                if req.depth < 1 {
+                    let mut follow = 0usize;
+                    for n in &res_nodes {
+                        if follow >= 2 {
+                            break;
+                        }
+                        let addr = n.addr;
+                        if addr == node_addr || !valid_peer_addr(addr, inner.config.allow_ipv6) {
+                            continue;
+                        }
+                        follow += 1;
+                        inner
+                            .send_hash(HashRequest {
+                                info_hash: req.info_hash,
+                                node: Some(addr),
+                                direct_peer: None,
+                                depth: req.depth + 1,
+                                retries: req.retries,
+                            })
+                            .await;
+                    }
+                }
                 return;
             }
-            let hash_peers: Vec<HashPeer> = res.values.iter().map(|p| HashPeer::new(*p)).collect();
+            inner.counters.get_peers_with_values.fetch_add(1, Ordering::Relaxed);
+            if req.depth == 0 {
+                inner
+                    .counters
+                    .get_peers_with_values_depth0
+                    .fetch_add(1, Ordering::Relaxed);
+            } else {
+                inner
+                    .counters
+                    .get_peers_with_values_depth1
+                    .fetch_add(1, Ordering::Relaxed);
+            }
+            inner
+                .counters
+                .get_peers_values
+                .fetch_add(values.len() as u64, Ordering::Relaxed);
+            let hash_peers: Vec<HashPeer> = values.iter().map(|p| HashPeer::new(*p)).collect();
             inner.ktable.put_hash(req.info_hash, &hash_peers);
+            let should_send = req.retries > 0
+                || inner.metadata_seen.insert(req.info_hash, ()).is_none();
+            if !should_send {
+                inner
+                    .counters
+                    .metadata_duplicate_skipped
+                    .fetch_add(1, Ordering::Relaxed);
+                return;
+            }
+            let alt_nodes: Vec<SocketAddr> = res_nodes
+                .iter()
+                .map(|n| n.addr)
+                .filter(|a| *a != node_addr && valid_peer_addr(*a, inner.config.allow_ipv6))
+                .take(4)
+                .collect();
             inner
                 .send_metadata_request(MetadataRequest {
                     info_hash: req.info_hash,
                     node: Some(node_addr),
-                    peers: res.values,
+                    peers: values,
+                    alt_nodes,
+                    retries: req.retries,
                 })
                 .await;
         }
         Err(err) => {
+            inner.counters.get_peers_fail.fetch_add(1, Ordering::Relaxed);
             debug!(addr = %node_addr, error = %err, "get_peers failed");
             inner.ktable.drop_addr(node_addr.ip());
         }
@@ -605,7 +913,7 @@ fn spawn_get_peers_workers(
     rx: mpsc::Receiver<HashRequest>,
     shutdown: CancellationToken,
 ) -> Vec<JoinHandle<()>> {
-    let workers = (10 * inner.config.scaling_factor.max(1)).clamp(8, 100);
+    let workers = (85 * inner.config.scaling_factor.max(1)).clamp(32, 850);
     let rx = Arc::new(tokio::sync::Mutex::new(rx));
     let mut handles = Vec::with_capacity(workers);
     for _ in 0..workers {
@@ -636,7 +944,11 @@ async fn fetch_metadata_request(
     let mut seen = HashSet::new();
     let mut peers = Vec::new();
     for raw in req.peers {
-        if raw.port() == 0 {
+        if !valid_peer_addr(raw, inner.config.allow_ipv6) {
+            inner
+                .counters
+                .metadata_peers_filtered
+                .fetch_add(1, Ordering::Relaxed);
             continue;
         }
         let peer = canonical_peer_addr(raw);
@@ -649,6 +961,7 @@ async fn fetch_metadata_request(
         peers.push(peer);
     }
     if peers.is_empty() {
+        inner.counters.metadata_no_peers.fetch_add(1, Ordering::Relaxed);
         return None;
     }
 
@@ -685,8 +998,36 @@ async fn fetch_metadata_request(
                     return Some(resp);
                 }
                 Err(err) => {
+                    match &err {
+                        RequesterError::Timeout => {
+                            inner.counters.peer_timeout.fetch_add(1, Ordering::Relaxed);
+                        }
+                        RequesterError::Busy => {
+                            inner.counters.peer_busy.fetch_add(1, Ordering::Relaxed);
+                        }
+                        RequesterError::Io(_) => {
+                            inner.counters.peer_io.fetch_add(1, Ordering::Relaxed);
+                        }
+                        RequesterError::NoExtensionProtocol => {
+                            inner.counters.peer_no_extension.fetch_add(1, Ordering::Relaxed);
+                        }
+                        RequesterError::InvalidHandshake | RequesterError::InfoHashMismatch => {
+                            inner.counters.peer_handshake.fetch_add(1, Ordering::Relaxed);
+                        }
+                        RequesterError::PeerRejected => {
+                            inner.counters.peer_rejected.fetch_add(1, Ordering::Relaxed);
+                        }
+                        RequesterError::Metadata(_) | RequesterError::ExtensionHandshake(_) | RequesterError::Metainfo(_) => {
+                            inner.counters.peer_metadata_error.fetch_add(1, Ordering::Relaxed);
+                        }
+                        _ => {
+                            inner.counters.peer_other_error.fetch_add(1, Ordering::Relaxed);
+                        }
+                    }
                     debug!(%peer, error = %err, "metadata fetch failed for peer");
-                    inner.failed_peers.add(peer);
+                    if !matches!(err, RequesterError::Busy) {
+                        inner.failed_peers.add(peer);
+                    }
                     spawn_next(&mut set, &mut iter);
                 }
             }
@@ -695,10 +1036,18 @@ async fn fetch_metadata_request(
 
     let resp = match tokio::time::timeout(budget, race).await {
         Ok(Some(resp)) => resp,
-        _ => return None,
+        Ok(None) => {
+            inner.counters.metadata_all_peers_failed.fetch_add(1, Ordering::Relaxed);
+            return None;
+        }
+        Err(_) => {
+            inner.counters.metadata_budget_timeout.fetch_add(1, Ordering::Relaxed);
+            return None;
+        }
     };
 
     if let Err(err) = banning::check(&resp.info) {
+        inner.counters.metadata_banned.fetch_add(1, Ordering::Relaxed);
         debug!(info_hash = %req.info_hash, error = %err, "banned metadata");
         return None;
     }
@@ -727,6 +1076,7 @@ async fn fetch_metadata_request(
     Some(DiscoveredTorrent {
         info_hash: req.info_hash,
         meta_info: resp.info,
+        metadata_size: resp.metadata_size,
         node: req.node,
         scrape,
     })
@@ -737,7 +1087,7 @@ fn spawn_metadata_workers(
     rx: mpsc::Receiver<MetadataRequest>,
     shutdown: CancellationToken,
 ) -> Vec<JoinHandle<()>> {
-    let workers = (10 * inner.config.scaling_factor.max(1)).clamp(16, 100);
+    let workers = (85 * inner.config.scaling_factor.max(1)).clamp(64, 850);
     let rx = Arc::new(tokio::sync::Mutex::new(rx));
     let mut handles = Vec::with_capacity(workers);
     for _ in 0..workers {
@@ -754,8 +1104,41 @@ fn spawn_metadata_workers(
                     } => req,
                 };
                 let Some(req) = req else { return };
-                if let Some(torrent) = fetch_metadata_request(Arc::clone(&inner), req).await {
+                let result = fetch_metadata_request(Arc::clone(&inner), req.clone()).await;
+                inner.counters.metadata_processed.fetch_add(1, Ordering::Relaxed);
+                if let Some(torrent) = result {
+                    inner.counters.metadata_success.fetch_add(1, Ordering::Relaxed);
+                    if req.retries > 0 {
+                        inner
+                            .counters
+                            .metadata_retry_success
+                            .fetch_add(1, Ordering::Relaxed);
+                    }
                     let _ = inner.output_tx.send(torrent).await;
+                } else {
+                    inner.counters.metadata_failed.fetch_add(1, Ordering::Relaxed);
+                    if req.retries < 1 {
+                        if let Some(alt) = req
+                            .alt_nodes
+                            .iter()
+                            .find(|a| Some(**a) != req.node)
+                            .copied()
+                        {
+                            inner
+                                .counters
+                                .metadata_retries_sent
+                                .fetch_add(1, Ordering::Relaxed);
+                            inner
+                                .send_hash(HashRequest {
+                                    info_hash: req.info_hash,
+                                    node: Some(alt),
+                                    direct_peer: None,
+                                    depth: 1,
+                                    retries: req.retries + 1,
+                                })
+                                .await;
+                        }
+                    }
                 }
             }
         }));

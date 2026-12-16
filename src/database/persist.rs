@@ -634,6 +634,7 @@ mod tests {
         let discovered = DiscoveredTorrent {
             info_hash: id,
             meta_info: info,
+            metadata_size: 0,
             node: None,
             scrape: Some(crate::dhtcrawler::crawler::ScrapeStats {
                 seeders: 5,

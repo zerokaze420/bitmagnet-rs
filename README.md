@@ -66,6 +66,34 @@ lzc-cli lpk install dist-lpk/application.lpk --apk n
 - `ghcr.io/zerokaze420/bitmagnet-rs:latest`
 - `ghcr.io/zerokaze420/bitmagnet-rs:<version>`
 
+## 性能与可观测性 CLI（无前端开销）
+
+提供独立编译的精简 CLI `bitmagnet-bench`，不内嵌/加载 Web 前端资源，适合性能回归和可观测性接口压测。发布包位于 `dist/bitmagnet-bench-linux-amd64`。
+
+离线核心微基准（不访问网络、不需要数据库）：
+
+```bash
+./dist/bitmagnet-bench-linux-amd64 protocol --iterations 2000
+./dist/bitmagnet-bench-linux-amd64 protocol --iterations 2000 --json
+```
+
+HTTP 可观测性/API 压测（仅请求 `/status`、`/metrics`、`/torznab/api?t=caps`、`/graphql`，不请求 `/webui/`）：
+
+```bash
+./dist/bitmagnet-bench-linux-amd64 api --url http://127.0.0.1:3333 --requests 200 --concurrency 16
+# 可附带目标进程 PID 采集 RSS 峰值，或输出 JSON
+./dist/bitmagnet-bench-linux-amd64 api --url http://127.0.0.1:3333 --pid <bitmagnet_pid> --json
+# 需要登录态时
+./dist/bitmagnet-bench-linux-amd64 api --url http://127.0.0.1:3333 --token <session-token>
+```
+
+构建：
+
+```bash
+cargo build --release --bin bitmagnet-bench
+cp target/release/bitmagnet-bench dist/bitmagnet-bench-linux-amd64
+```
+
 ## 测试
 
 ```bash

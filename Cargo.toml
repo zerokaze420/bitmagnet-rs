@@ -9,6 +9,10 @@ description = "Rust port of bitmagnet-ng backend"
 name = "bitmagnet"
 path = "src/main.rs"
 
+[[bin]]
+name = "bitmagnet-bench"
+path = "src/bin/bitmagnet-bench.rs"
+
 [lib]
 name = "bitmagnet_rs"
 path = "src/lib.rs"

@@ -394,6 +394,24 @@ impl Btree {
         self.node.has(&xor)
     }
 
+    pub fn can_put(&self, id: &NodeId) -> bool {
+        if *id == self.origin {
+            return false;
+        }
+        let xor = xor(id, &self.origin);
+        if self.node.has(&xor) {
+            return false;
+        }
+        let bucket = self.bucket_of(&xor);
+        if self.bucket_counts[bucket] >= self.k {
+            let bits = bits_of(&xor);
+            if !self.splitting_enabled || self.node.count_closer_than_subpath(&bits) >= self.k {
+                return false;
+            }
+        }
+        true
+    }
+
     pub fn put(&mut self, id: NodeId) -> PutResult {
         if id == self.origin {
             return PutResult::Rejected;

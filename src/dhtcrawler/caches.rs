@@ -31,9 +31,12 @@ impl<K: Eq + std::hash::Hash + Clone> ExpiringCache<K> {
 
     fn prune_if_needed(&mut self) {
         let now = (self.now)();
-        if self.entries.len() < self.capacity
-            && now.duration_since(self.last_prune) < self.ttl.min(Duration::from_secs(60))
-        {
+        let since_prune = now.duration_since(self.last_prune);
+        if self.entries.len() < self.capacity {
+            if since_prune < self.ttl.min(Duration::from_secs(60)) {
+                return;
+            }
+        } else if since_prune < Duration::from_secs(1) {
             return;
         }
         self.entries
@@ -42,7 +45,8 @@ impl<K: Eq + std::hash::Hash + Clone> ExpiringCache<K> {
             let mut order: Vec<(K, Instant)> =
                 self.entries.iter().map(|(k, t)| (k.clone(), *t)).collect();
             order.sort_by_key(|(_, t)| *t);
-            let remove_count = self.entries.len() + 1 - self.capacity;
+            let target = (self.capacity * 9 / 10).max(1);
+            let remove_count = self.entries.len().saturating_sub(target);
             for (key, _) in order.into_iter().take(remove_count) {
                 self.entries.remove(&key);
             }
