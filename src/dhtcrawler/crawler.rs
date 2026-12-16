@@ -149,6 +149,10 @@ pub struct CrawlerCounters {
     metadata_retry_success: AtomicU64,
     metadata_duplicate_skipped: AtomicU64,
     nodes_evicted: AtomicU64,
+    sample_ticks: AtomicU64,
+    sample_eligible_total: AtomicU64,
+    sample_fallback_total: AtomicU64,
+    sample_dispatched_total: AtomicU64,
 }
 
 #[derive(Clone, Debug, Default, serde::Serialize)]
@@ -195,6 +199,10 @@ pub struct CrawlerStats {
     pub metadata_retry_success: u64,
     pub metadata_duplicate_skipped: u64,
     pub nodes_evicted: u64,
+    pub sample_ticks: u64,
+    pub sample_eligible_total: u64,
+    pub sample_fallback_total: u64,
+    pub sample_dispatched_total: u64,
 }
 
 impl CrawlerCounters {
@@ -243,6 +251,10 @@ impl CrawlerCounters {
             metadata_retry_success: get(&self.metadata_retry_success),
             metadata_duplicate_skipped: get(&self.metadata_duplicate_skipped),
             nodes_evicted: get(&self.nodes_evicted),
+            sample_ticks: get(&self.sample_ticks),
+            sample_eligible_total: get(&self.sample_eligible_total),
+            sample_fallback_total: get(&self.sample_fallback_total),
+            sample_dispatched_total: get(&self.sample_dispatched_total),
         }
     }
 }
@@ -706,16 +718,29 @@ async fn sample_infohashes_loop(inner: Arc<Inner>, shutdown: CancellationToken) 
         }
         let queued_pressure = inner.get_peers_tx.capacity() < 200
             || inner.metadata_tx.capacity() < 200;
-        let batch = if queued_pressure { 10 } else { 60 };
-        let fallback_floor = if queued_pressure { 3 } else { 20 };
-        let nodes = inner
+        let batch = if queued_pressure { 30 } else { 60 };
+        let fallback_floor = if queued_pressure { 10 } else { 20 };
+        let claim = inner
             .ktable
             .claim_nodes_for_sample_info_hashes(batch, fallback_floor);
-        for node in nodes {
+        inner.counters.sample_ticks.fetch_add(1, Ordering::Relaxed);
+        inner
+            .counters
+            .sample_eligible_total
+            .fetch_add(claim.eligible as u64, Ordering::Relaxed);
+        inner
+            .counters
+            .sample_fallback_total
+            .fetch_add(claim.fallback as u64, Ordering::Relaxed);
+        for node in claim.nodes {
             let Ok(permit) = inner.sample_sem.clone().try_acquire_owned() else {
                 inner.counters.node_sem_skipped.fetch_add(1, Ordering::Relaxed);
                 break;
             };
+            inner
+                .counters
+                .sample_dispatched_total
+                .fetch_add(1, Ordering::Relaxed);
             let inner = Arc::clone(&inner);
             tokio::spawn(async move {
                 let _permit = permit;

@@ -253,6 +253,13 @@ pub struct SampleHashesAndNodesResult {
     pub total_hashes: usize,
 }
 
+#[derive(Debug, Default)]
+pub struct SampleClaim {
+    pub nodes: Vec<NodeSnapshot>,
+    pub eligible: usize,
+    pub fallback: usize,
+}
+
 pub struct KTable {
     inner: RwLock<Inner>,
 }
@@ -461,9 +468,9 @@ impl KTable {
         &self,
         limit: usize,
         fallback_floor: usize,
-    ) -> Vec<NodeSnapshot> {
+    ) -> SampleClaim {
         if limit == 0 {
-            return Vec::new();
+            return SampleClaim::default();
         }
         let now = SystemTime::now();
         let mut inner = self.write();
@@ -481,8 +488,10 @@ impl KTable {
                 .unwrap_or(UNKNOWN_TIME)
         });
         eligible.truncate(limit);
+        let eligible_count = eligible.len();
         let mut selected = eligible;
         let selected_set: HashSet<Id> = selected.iter().copied().collect();
+        let mut fallback_count = 0usize;
         if selected.len() < fallback_floor {
             let mut future: Vec<(Id, SystemTime)> = inner
                 .nodes
@@ -500,11 +509,10 @@ impl KTable {
                 .map(|(id, node)| (*id, node.next_sample_at))
                 .collect();
             future.sort_by_key(|(_, next)| *next);
-            let need = fallback_floor
-                .saturating_sub(selected.len())
-                .min(limit.saturating_sub(selected.len()));
+            let need = limit.saturating_sub(selected.len());
             for (id, _) in future.into_iter().take(need) {
                 selected.push(id);
+                fallback_count += 1;
             }
         }
         let mut snapshots = Vec::with_capacity(selected.len());
@@ -517,7 +525,11 @@ impl KTable {
                 snapshots.push(snapshot);
             }
         }
-        snapshots
+        SampleClaim {
+            nodes: snapshots,
+            eligible: eligible_count,
+            fallback: fallback_count,
+        }
     }
 
     pub fn evict_unproductive_nodes(&self, max_to_drop: usize) -> usize {
@@ -775,7 +787,7 @@ mod tests {
     fn sample_claim_falls_back_when_pool_future_and_caps_backoff() {
         let kt = KTable::new(Id([0x05; 20]));
         let now = SystemTime::now();
-        for i in 0..4u8 {
+        for i in 0..12u8 {
             let id = Id([0x10 + i; 20]);
             kt.put_node(
                 id,
@@ -801,13 +813,18 @@ mod tests {
             }
         }
         let first = kt.claim_nodes_for_sample_info_hashes(10, 2);
-        assert_eq!(first.len(), 2);
+        assert_eq!(first.eligible, 0);
+        assert_eq!(first.fallback, 10);
+        assert_eq!(first.nodes.len(), 10);
         let second = kt.claim_nodes_for_sample_info_hashes(10, 2);
-        assert_eq!(second.len(), 2);
+        assert_eq!(second.eligible, 0);
+        assert_eq!(second.fallback, 2);
+        assert_eq!(second.nodes.len(), 2);
         assert!(first
+            .nodes
             .iter()
-            .all(|a| second.iter().all(|b| a.id != b.id)));
-        assert!(kt.claim_nodes_for_sample_info_hashes(10, 2).is_empty());
+            .all(|a| second.nodes.iter().all(|b| a.id != b.id)));
+        assert!(kt.claim_nodes_for_sample_info_hashes(10, 2).nodes.is_empty());
     }
 
     #[test]
