@@ -2,10 +2,10 @@ use super::error::KrpcError;
 use super::msg::{Msg, MsgArgs, NodeAddr, RecvMsg};
 use super::responder::Responder;
 use super::{Y_ERROR, Y_QUERY, Y_RESPONSE};
-use std::collections::HashMap;
+use dashmap::DashMap;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::{AtomicBool, AtomicU16, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::Duration;
 use tokio::net::UdpSocket;
 use tokio::sync::{mpsc, oneshot};
@@ -69,7 +69,7 @@ struct Inner {
     socket: Arc<UdpSocket>,
     responder: Arc<Responder>,
     config: ServerConfig,
-    pending: Mutex<HashMap<(SocketAddr, [u8; 2]), oneshot::Sender<RecvMsg>>>,
+    pending: DashMap<(SocketAddr, [u8; 2]), oneshot::Sender<RecvMsg>>,
     counter: AtomicU16,
     started: AtomicBool,
 }
@@ -92,7 +92,7 @@ impl DhtServer {
                     query_timeout: config.query_timeout,
                     ..config.clone()
                 },
-                pending: Mutex::new(HashMap::new()),
+                pending: DashMap::new(),
                 counter: AtomicU16::new(1),
                 started: AtomicBool::new(false),
             }),
@@ -163,10 +163,7 @@ impl DhtServer {
         let addr = canonical_socket_addr(addr);
         let key_t = self.inner.next_transaction_id(&addr).await?;
         let (tx, rx) = oneshot::channel();
-        {
-            let mut pending = self.inner.pending.lock().unwrap_or_else(|e| e.into_inner());
-            pending.insert((addr, key_t), tx);
-        }
+        self.inner.pending.insert((addr, key_t), tx);
         let msg = Msg {
             q: Some(method.to_string()),
             a: Some(args),
@@ -194,18 +191,14 @@ impl DhtServer {
 
 impl Inner {
     fn remove_pending(&self, addr: &SocketAddr, t: [u8; 2]) {
-        self.pending
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(&(*addr, t));
+        self.pending.remove(&(*addr, t));
     }
 
     async fn next_transaction_id(&self, addr: &SocketAddr) -> Result<[u8; 2], ClientError> {
         for _ in 0..65536 {
             let id = self.counter.fetch_add(1, Ordering::Relaxed);
             let t = id.to_be_bytes();
-            let pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
-            if !pending.contains_key(&(*addr, t)) {
+            if !self.pending.contains_key(&(*addr, t)) {
                 return Ok(t);
             }
         }
@@ -266,11 +259,7 @@ async fn run_server(inner: Arc<Inner>) -> std::io::Result<()> {
             Y_RESPONSE | Y_ERROR => {
                 if msg.t.len() == 2 {
                     let t = [msg.t[0], msg.t[1]];
-                    let tx = inner
-                        .pending
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .remove(&(from, t));
+                    let tx = inner.pending.remove(&(from, t)).map(|(_, tx)| tx);
                     if let Some(tx) = tx {
                         let recv = RecvMsg {
                             msg,

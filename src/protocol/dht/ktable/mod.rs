@@ -1,9 +1,9 @@
 pub mod btree;
 
 use crate::protocol::id::Id;
+use parking_lot::{RwLock, RwLockReadGuard, RwLockWriteGuard};
 use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, SocketAddr};
-use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, SystemTime};
 
 const NODES_K: usize = 80;
@@ -213,7 +213,7 @@ pub struct SampleHashesAndNodesResult {
 }
 
 pub struct KTable {
-    inner: Mutex<Inner>,
+    inner: RwLock<Inner>,
 }
 
 struct Inner {
@@ -238,7 +238,7 @@ pub fn canonical_ip(ip: IpAddr) -> IpAddr {
 impl KTable {
     pub fn new(origin: Id) -> Self {
         Self {
-            inner: Mutex::new(Inner {
+            inner: RwLock::new(Inner {
                 origin,
                 nodes: HashMap::new(),
                 hashes: HashMap::new(),
@@ -250,16 +250,20 @@ impl KTable {
     }
 
     pub fn origin(&self) -> Id {
-        self.lock().origin
+        self.read().origin
     }
 
-    fn lock(&self) -> MutexGuard<'_, Inner> {
-        self.inner.lock().unwrap_or_else(|e| e.into_inner())
+    fn read(&self) -> RwLockReadGuard<'_, Inner> {
+        self.inner.read()
+    }
+
+    fn write(&self) -> RwLockWriteGuard<'_, Inner> {
+        self.inner.write()
     }
 
     pub fn put_node(&self, id: Id, addr: SocketAddr, options: &[NodeOption]) -> btree::PutResult {
         let addr = SocketAddr::new(canonical_ip(addr.ip()), addr.port());
-        let mut inner = self.lock();
+        let mut inner = self.write();
         let result = inner.nodes_btree.put(id.0);
         match result {
             btree::PutResult::Accepted => {
@@ -292,7 +296,7 @@ impl KTable {
     }
 
     pub fn drop_node(&self, id: Id) -> bool {
-        let mut inner = self.lock();
+        let mut inner = self.write();
         let Some(node) = inner.nodes.remove(&id) else {
             return false;
         };
@@ -301,7 +305,7 @@ impl KTable {
     }
 
     pub fn drop_addr(&self, addr: IpAddr) -> bool {
-        let inner = self.lock();
+        let inner = self.read();
         let key = canonical_ip(addr);
         let Some(info) = inner.reverse.get(&key) else {
             return false;
@@ -314,7 +318,7 @@ impl KTable {
     }
 
     pub fn put_hash(&self, id: Id, peers: &[HashPeer]) -> btree::PutResult {
-        let mut inner = self.lock();
+        let mut inner = self.write();
         let result = inner.hashes_btree.put(id.0);
         match result {
             btree::PutResult::Accepted => {
@@ -345,7 +349,7 @@ impl KTable {
     }
 
     pub fn get_closest_nodes(&self, id: Id) -> Vec<NodeSnapshot> {
-        let inner = self.lock();
+        let inner = self.read();
         let closest = inner.nodes_btree.closest(&id.0, 8);
         closest
             .into_iter()
@@ -359,7 +363,7 @@ impl KTable {
     }
 
     pub fn get_oldest_nodes(&self, cutoff: SystemTime, n: usize) -> Vec<NodeSnapshot> {
-        let inner = self.lock();
+        let inner = self.read();
         let mut peers: Vec<NodeSnapshot> = inner
             .nodes
             .values()
@@ -374,7 +378,7 @@ impl KTable {
     }
 
     pub fn get_nodes_for_sample_info_hashes(&self, n: usize) -> Vec<NodeSnapshot> {
-        let inner = self.lock();
+        let inner = self.read();
         let now = SystemTime::now();
         inner
             .nodes
@@ -386,7 +390,7 @@ impl KTable {
     }
 
     pub fn filter_known_addrs(&self, addrs: &[IpAddr]) -> Vec<IpAddr> {
-        let inner = self.lock();
+        let inner = self.read();
         addrs
             .iter()
             .copied()
@@ -395,7 +399,7 @@ impl KTable {
     }
 
     pub fn get_hash_or_closest_nodes(&self, id: Id) -> GetHashOrClosestNodesResult {
-        let inner = self.lock();
+        let inner = self.read();
         if let Some(hash) = inner.hashes.get(&id) {
             return GetHashOrClosestNodesResult {
                 hash: Some(HashSnapshot {
@@ -425,7 +429,7 @@ impl KTable {
     }
 
     pub fn sample_hashes_and_nodes(&self) -> SampleHashesAndNodesResult {
-        let inner = self.lock();
+        let inner = self.read();
         let n_hashes = 20usize;
         let hashes: Vec<HashSnapshot> = inner
             .hashes
@@ -525,7 +529,7 @@ mod tests {
         assert!(got.found);
         let hash = got.hash.unwrap();
         assert_eq!(hash.peers.len(), MAX_PEERS_PER_HASH);
-        assert_eq!(kt.lock().reverse.len(), MAX_PEERS_PER_HASH);
+        assert_eq!(kt.read().reverse.len(), MAX_PEERS_PER_HASH);
 
         let shared = addr(203, 0, 0, 10);
         let node_id = Id([0x22; 20]);
@@ -536,14 +540,14 @@ mod tests {
         assert!(kt.drop_node(node_id));
 
         {
-            let mut inner = kt.lock();
+            let mut inner = kt.write();
             let cutoff = SystemTime::now() - Duration::from_secs(3600 * 2);
             if let Some(h) = inner.hashes.get_mut(&hash_id) {
                 h.updated_at = cutoff;
             }
             inner.prune_expired_hashes(SystemTime::now(), 10);
         }
-        assert_eq!(kt.lock().reverse.len(), 0);
+        assert_eq!(kt.read().reverse.len(), 0);
     }
 
     #[test]

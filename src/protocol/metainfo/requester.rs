@@ -349,12 +349,18 @@ where
             ));
         }
         if message.len() < 2 {
-            return Err(RequesterError::Metadata("extension message too short".into()));
+            return Err(RequesterError::Metadata(
+                "extension message too short".into(),
+            ));
         }
         let (value, end) = decode_value(&message[2..])?;
         let dict = match value {
             Value::Dict(d) => d,
-            _ => return Err(RequesterError::Metadata("extension dict is not a dict".into())),
+            _ => {
+                return Err(RequesterError::Metadata(
+                    "extension dict is not a dict".into(),
+                ))
+            }
         };
         let msg_type = dict_get_i64(&dict, "msg_type")
             .ok_or_else(|| RequesterError::Metadata("missing msg_type".into()))?;
@@ -364,7 +370,9 @@ where
         if msg_type != 1 {
             ignored += 1;
             if ignored > MAX_IGNORED_MESSAGES {
-                return Err(RequesterError::Metadata("too many non-data metadata messages".into()));
+                return Err(RequesterError::Metadata(
+                    "too many non-data metadata messages".into(),
+                ));
             }
             continue;
         }
