@@ -92,11 +92,11 @@ Standard command:
 
 Root cause: `sample_hashes_new` dropped from **316/s → 75/s**, while `sample_hashes_ignored` rose from **17/s → 200–296/s**; the KTable node pool declined from **9,344 → 8,838** and new nodes were rejected (`k_rej` 600+/s). Re-sampling the same old nodes and exhausting the node pool caused new-hash supply to decay.
 
-### After fix (commit `0b93702`)
+### After fix (commit `0b93702`, 660s window)
 
 - Total: **18,748 unique torrents**
 - Average: **28.41 torrents/s (1,704 torrents/min)**
-- Final buckets stayed at **22–28 torrents/s**, with no collapse to a low-yield steady state
+- Within the **660s window**, final buckets stayed at **22–28 torrents/s**; however, a follow-up 30-minute validation dropped sharply at about t≈671s (29.7 → 7.8 torrents/s) and was later addressed by `9278e59` (sample claim, low-water fallback, stale-node eviction) and `3926850` (fallback fills the whole batch). Do not interpret this 660s result as an indefinitely sustainable steady state; see the 5-hour test below.
 - Resources: CPU **57.7%**, RSS **118 MB**, peak **127.8 MB**, no OOM, no panic
 
 | Bucket | 60s | 120s | 180s | 240s | 300s | 360s | 420s | 480s | 540s | 600s |
@@ -113,6 +113,49 @@ Key fixes:
 - KTable: `NODES_K` increased **640 → 1280**, growing the node pool from about **9k → about 13.9k**.
 - Discovery flow: check whether KTable can accept a node before writing to the seen cache, so rejected nodes do not poison deduplication.
 - Sampling backpressure: reduce the sample batch from **60 → 10** when queues become shallow.
+
+## 5-hour long-run test (18000s)
+
+Test conditions: `bench-host` (1 vCPU / 512 MiB / Debian 12, Proxmox VM), no database, no HTTP/WebUI, real DHT, `scaling_factor=10`; 30s buckets, **588 samples**. Run with the bench3 binary built from `3926850`.
+
+Command:
+
+```bash
+./dist/bitmagnet-bench-linux-amd64 crawl \
+  --duration-secs 18000 \
+  --scaling-factor 10 \
+  --report-interval-secs 30 \
+  --json
+```
+
+### Overall metrics
+
+- Total: **210,421 torrents** (unique 210,421, duplicate 0)
+- Average: **11.69 torrents/s = 701 torrents/min**
+- Average CPU: **32.6%**
+- Peak RSS: **198.85 MB** (about 130 MB at start → about 196 MB at end)
+- Network: rx total **16.26 GB** (average about **903 KB/s**)
+- Sampling did not starve: `sample_ok` stayed stable at **36–39/s**
+- Dedup saturation: `sample_hashes_new` **164 → 79/s**, `sample_hashes_ignored` **208 → 291/s**
+- Downstream: `get_peers_ok` **333 → 154/s**, `metadata_success` **18 → 8.7/s**
+- KTable nodes: **13.4k → 9.8k** (ending at **9,903**)
+
+### Hourly data
+
+| Period | Torrents | Rate (torrents/s) | Rate (torrents/min) |
+|---|---:|---:|---:|
+| 0–60 min | 64,635 | 17.95 | 1,077 |
+| 60–120 min | 42,280 | 11.74 | 704 |
+| 120–180 min | 37,592 | 10.44 | 626 |
+| 180–240 min | 34,485 | 9.58 | 575 |
+| 240–300 min | 31,359 | 8.71 | 523 |
+
+### Trend and cause
+
+- First 10 minutes peaked at about **35.4 torrents/s**, then gradually declined; final buckets were **7.9–8.8 torrents/s**, and the fifth hour averaged **8.7 torrents/s (523 torrents/min)**.
+- This was **not sampling starvation**: `sample_ok` stayed stable at 36–39/s and sampling tasks kept running.
+- The cause was **rising duplicate hash share (dedup saturation)**: `sample_hashes_new` fell from 164/s to 79/s while `ignored` rose from 208/s to 291/s, reducing useful `get_peers`/`metadata` output; the node pool also declined from 13.4k to 9.8k under eviction.
+- Follow-up node-pool refresh commit `fa5c739` (stale TTL eviction, high-water gating, dedicated `find_node` semaphore) is being validated in bench4 and is not yet complete.
 
 <style>
 .chart-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(320px,1fr));gap:16px;margin:20px 0}
@@ -137,6 +180,11 @@ Key fixes:
     <h3>660s long-run: before vs after fix (torrents/s)</h3>
     <div class="chart-box"><canvas id="longrunChart"></canvas></div>
     <p class="chart-note">Before fix fell to 7.4 torrents/s; after fix stayed at 22–28 torrents/s in the final buckets.</p>
+  </div>
+  <div class="chart-card wide">
+    <h3>5-hour long run: 5-minute average throughput (torrents/s)</h3>
+    <div class="chart-box tall"><canvas id="long5hChart"></canvas></div>
+    <p class="chart-note">x axis 0–300 minutes, 60 points (5-minute averages); after the early peak, throughput slowly decays as dedup saturates.</p>
   </div>
   <div class="chart-card wide">
     <h3>Public data comparison (torrents/s, log scale)</h3>
@@ -264,7 +312,62 @@ Key fixes:
   Chart.defaults.borderColor = 'rgba(148,163,184,0.16)';
   const grid = 'rgba(148,163,184,0.16)';
   const text = '#cbd5e1';
-  const colors = ['#38bdf8', '#60a5fa', '#93c5fd', '#818cf8', '#a78bfa', '#f472b6', '#34d399'];
+  const values = [34.3,36.5,18.4,18.0,14.7,11.7,14.5,15.6,15.1,12.2,11.2,13.4,13.2,12.1,12.7,11.1,12.5,12.1,11.1,12.0,10.9,10.8,10.8,11.5,10.8,10.2,11.8,11.0,10.6,10.7,10.1,11.0,10.5,9.8,9.8,9.2,9.6,9.5,11.1,9.9,10.4,8.8,9.8,9.2,10.5,9.5,9.1,7.6,9.7,10.1,8.2,9.5,7.3,9.1,8.7,8.6,8.9,8.7,8.7,7.0];
+  new Chart(document.getElementById('long5hChart'), {
+    type: 'line',
+    data: {
+      datasets: [{
+        label: 'torrents/s (5-minute average)',
+        data: values.map(function (v, i) { return { x: (i + 1) * 5, y: v }; }),
+        borderColor: '#fbbf24',
+        backgroundColor: 'rgba(251,191,36,0.15)',
+        pointBackgroundColor: '#fbbf24',
+        pointRadius: 1.5,
+        borderWidth: 2,
+        tension: 0.2,
+        fill: false
+      }]
+    },
+    options: {
+      responsive: true,
+      maintainAspectRatio: false,
+      plugins: {
+        legend: { labels: { color: text } },
+        tooltip: {
+          callbacks: {
+            title: function (items) { return 'Minute ' + items[0].parsed.x; },
+            label: function (ctx) { return ctx.parsed.y.toFixed(2) + ' torrents/s'; }
+          }
+        }
+      },
+      scales: {
+        x: {
+          type: 'linear',
+          min: 0,
+          max: 300,
+          title: { display: true, text: 'Time (minutes)', color: text },
+          ticks: { color: text, stepSize: 30 },
+          grid: { color: grid }
+        },
+        y: {
+          beginAtZero: true,
+          title: { display: true, text: 'torrents/s', color: text },
+          ticks: { color: text },
+          grid: { color: grid }
+        }
+      }
+    }
+  });
+})();
+</script>
+<script>
+(function () {
+  if (typeof Chart === 'undefined') return;
+  Chart.defaults.color = '#cbd5e1';
+  Chart.defaults.borderColor = 'rgba(148,163,184,0.16)';
+  const grid = 'rgba(148,163,184,0.16)';
+  const text = '#cbd5e1';
+  const colors = ['#38bdf8', '#60a5fa', '#93c5fd', '#818cf8', '#a78bfa', '#f472b6', '#34d399', '#2dd4bf', '#facc15'];
   new Chart(document.getElementById('publicCompareChart'), {
     type: 'bar',
     data: {
@@ -275,11 +378,13 @@ Key fixes:
       'Reddit r/homelab (2M/week)',
       'MagnetDB (5.75 years)',
       'IEEE Sybil (32,768 nodes)',
-      'bitmagnet-rs 120s run (32.95)'
+      'bitmagnet-rs 120s run (32.95)',
+      'bitmagnet-rs 5h average (11.69)',
+      'bitmagnet-rs 5h last hour (8.72)'
       ],
       datasets: [{
         label: 'torrents/s (log scale)',
-        data: [16.7, 1.4, 1.5, 3.3, 0.16, 13.5, 32.95],
+        data: [16.7, 1.4, 1.5, 3.3, 0.16, 13.5, 32.95, 11.69, 8.72],
         backgroundColor: colors,
         borderRadius: 5
       }]
@@ -318,8 +423,10 @@ Key fixes:
 | Reddit r/homelab | About **2 million torrents/week** | ≈3.3 torrents/s | Community long-running report | — |
 | MagnetDB (arXiv 2501.09275) | magnetico **28,606,694 torrents over 5.75 years** | ≈0.16 torrents/s (about 13.6k/day) | Long-term average including index growth and operational variance | https://arxiv.org/abs/2501.09275 |
 | IEEE DSC 2016, *A Measurement Study on Mainline DHT and Magnet Link* | **10,149,649 magnet links over 10 days** | ≈13.5 torrents/s | Used **32,768 Sybil nodes** passively receiving `get_peers` (Sybil attack, not a sampling crawler) | https://ieeexplore.ieee.org/document/7866102 |
+| bitmagnet-rs 120s run (pure crawl) | **3,954 / 120s** | **32.95 torrents/s (1,977 torrents/min)** | Single 1 vCPU / 512 MiB host, short-window methodology | — |
+| bitmagnet-rs 5h run (bench3, `3926850`) | **210,421 unique / 5h** | **11.69 torrents/s (701 torrents/min)**; last hour **523 torrents/min (≈8.72/s)** | Same 1 vCPU / 512 MiB host; gradual decay from dedup saturation | — |
 
-Conclusion: at **28.41 torrents/s (1,704 torrents/min)** on a single 1 vCPU / 512 MiB host with a sampling crawler, this project exceeds the bitmagnet FAQ's 1,000 torrents/min upper bound. However, this is an **11-minute** short long-run and still far from the steady-state magnitude of MagnetDB's 5-year average (~0.16/s); a longer observation is required. Sources differ in hardware, network, whether database/HTTP is included, node strategy, and counting methodology, so they are not strict benchmark reproductions.
+Conclusion: the **120s** run reached **32.95 torrents/s (1,977 torrents/min)**, above the bitmagnet FAQ upper bound of 1,000 torrents/min. The **5-hour long run** averaged **11.69 torrents/s (701 torrents/min)**, which falls within the FAQ's typical **100–1,000 torrents/min** range; its last hour was **523 torrents/min**, and the 5h average is about **42k/hour**, above the author's reported ~5k/hour. Over longer horizons, new-hash output still decays as dedup saturates and is nowhere near the steady-state magnitude of MagnetDB's 5.75-year average (~0.16/s). Sources differ in hardware, network, whether database/HTTP is included, node strategy, and counting methodology, so they are not strict benchmark reproductions.
 
 ## Caveats
 

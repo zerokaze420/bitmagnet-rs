@@ -92,11 +92,11 @@
 
 根因：`sample_hashes_new` 从 **316/s → 75/s**，`sample_hashes_ignored` 从 **17/s → 200–296/s**；KTable 节点池在 **9,344 → 8,838** 之间回落，且新节点被拒（`k_rej` 600+/s）。重复采样旧节点和节点池枯竭导致新 hash 供给衰减。
 
-### 修复后（commit `0b93702`）
+### 修复后（commit `0b93702`，660s 窗口）
 
 - 总量：**18,748 unique torrents**
 - 均速：**28.41 条/s（1,704 条/分）**
-- 末段保持 **22–28 条/s** 平稳，不再掉到低产稳态
+- 在 **660s 窗口内**末段保持 **22–28 条/s**；但后续 30 分钟验证在约 t≈671s 再次出现断崖（29.7 → 7.8 条/s），随后由 `9278e59`（采样 claim、低水位 fallback、旧节点淘汰）与 `3926850`（fallback 补满 batch）修复。不要把这 660s 结果理解为可无限持续的稳态；更长期结果见下方「5 小时超长测试」。
 - 资源：CPU **57.7%**，RSS **118 MB**，峰值 **127.8 MB**，无 OOM、无 panic
 
 | 时间桶 | 60s | 120s | 180s | 240s | 300s | 360s | 420s | 480s | 540s | 600s |
@@ -113,6 +113,49 @@
 - KTable：`NODES_K` 从 **640 → 1280**，节点池从约 **9k → 约 13.9k**。
 - 发现流程：先判断 KTable 是否可接收，再写入 seen 缓存，避免被拒绝节点污染去重集合。
 - 采样背压：队列变浅时采样批次从 **60 → 10**。
+
+## 5 小时超长测试（18000s）
+
+测试条件：`bench-host`（1 vCPU / 512 MiB / Debian 12，Proxmox 虚拟机），无数据库、无 HTTP/WebUI，真实 DHT，`scaling_factor=10`；30s 分桶共 **588 个 samples**。使用 `3926850` 构建的 bench3。
+
+命令：
+
+```bash
+./dist/bitmagnet-bench-linux-amd64 crawl \
+  --duration-secs 18000 \
+  --scaling-factor 10 \
+  --report-interval-secs 30 \
+  --json
+```
+
+### 整体指标
+
+- 总量：**210,421 torrents**（unique 210,421，duplicate 0）
+- 均速：**11.69 条/s = 701 条/分**
+- CPU 平均：**32.6%**
+- 峰值 RSS：**198.85 MB**（起始约 130 MB → 结束约 196 MB）
+- 网络：rx 总 **16.26 GB**（平均约 **903 KB/s**）
+- 采样未饿死：`sample_ok` 稳定 **36–39/s**
+- 去重饱和：`sample_hashes_new` **164 → 79/s**，`sample_hashes_ignored` **208 → 291/s**
+- 下游：`get_peers_ok` **333 → 154/s**，`metadata_success` **18 → 8.7/s**
+- KTable 节点：**13.4k → 9.8k**（末尾 **9,903**）
+
+### 每小时数据
+
+| 时段 | torrents | 速率（条/s） | 速率（条/分） |
+|---|---:|---:|---:|
+| 0–60 min | 64,635 | 17.95 | 1,077 |
+| 60–120 min | 42,280 | 11.74 | 704 |
+| 120–180 min | 37,592 | 10.44 | 626 |
+| 180–240 min | 34,485 | 9.58 | 575 |
+| 240–300 min | 31,359 | 8.71 | 523 |
+
+### 趋势与原因
+
+- 前 10 分钟峰值约 **35.4 条/s**，随后缓慢递减；末段在 **7.9–8.8 条/s**，第 5 小时平均 **8.7 条/s（523 条/分）**。
+- 递减**不是采样调度饿死**：`sample_ok` 始终稳定在 36–39/s，采样任务一直在运行。
+- 原因是**重复 hash 占比升高（去重饱和）**：`sample_hashes_new` 从 164/s 降到 79/s，`ignored` 从 208/s 升到 291/s，导致 `get_peers`/`metadata` 有效产出下降；节点池也随淘汰从 13.4k 降到 9.8k。
+- 后续针对节点池换血的 `fa5c739`（stale TTL 淘汰、高水位门控、`find_node` 独立信号量）正在 bench4 中验证，尚未完成。
 
 <style>
 .chart-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(320px,1fr));gap:16px;margin:20px 0}
@@ -137,6 +180,11 @@
     <h3>660 秒长跑修复前后对比（torrents/s）</h3>
     <div class="chart-box"><canvas id="longrunChart"></canvas></div>
     <p class="chart-note">修复前末段掉到 7.4 条/s；修复后末段保持 22–28 条/s。</p>
+  </div>
+  <div class="chart-card wide">
+    <h3>5 小时超长测试：每 5 分钟平均吞吐（torrents/s）</h3>
+    <div class="chart-box tall"><canvas id="long5hChart"></canvas></div>
+    <p class="chart-note">x 轴 0–300 分钟，60 个点（每 5 分钟均值）；前段峰值后随去重饱和缓慢衰减。</p>
   </div>
   <div class="chart-card wide">
     <h3>公开数据对比（torrents/s，对数刻度）</h3>
@@ -264,7 +312,62 @@
   Chart.defaults.borderColor = 'rgba(148,163,184,0.16)';
   const grid = 'rgba(148,163,184,0.16)';
   const text = '#cbd5e1';
-  const colors = ['#38bdf8', '#60a5fa', '#93c5fd', '#818cf8', '#a78bfa', '#f472b6', '#34d399'];
+  const values = [34.3,36.5,18.4,18.0,14.7,11.7,14.5,15.6,15.1,12.2,11.2,13.4,13.2,12.1,12.7,11.1,12.5,12.1,11.1,12.0,10.9,10.8,10.8,11.5,10.8,10.2,11.8,11.0,10.6,10.7,10.1,11.0,10.5,9.8,9.8,9.2,9.6,9.5,11.1,9.9,10.4,8.8,9.8,9.2,10.5,9.5,9.1,7.6,9.7,10.1,8.2,9.5,7.3,9.1,8.7,8.6,8.9,8.7,8.7,7.0];
+  new Chart(document.getElementById('long5hChart'), {
+    type: 'line',
+    data: {
+      datasets: [{
+        label: 'torrents/s（5 分钟均值）',
+        data: values.map(function (v, i) { return { x: (i + 1) * 5, y: v }; }),
+        borderColor: '#fbbf24',
+        backgroundColor: 'rgba(251,191,36,0.15)',
+        pointBackgroundColor: '#fbbf24',
+        pointRadius: 1.5,
+        borderWidth: 2,
+        tension: 0.2,
+        fill: false
+      }]
+    },
+    options: {
+      responsive: true,
+      maintainAspectRatio: false,
+      plugins: {
+        legend: { labels: { color: text } },
+        tooltip: {
+          callbacks: {
+            title: function (items) { return '第 ' + items[0].parsed.x + ' 分钟'; },
+            label: function (ctx) { return ctx.parsed.y.toFixed(2) + ' torrents/s'; }
+          }
+        }
+      },
+      scales: {
+        x: {
+          type: 'linear',
+          min: 0,
+          max: 300,
+          title: { display: true, text: '时间（分钟）', color: text },
+          ticks: { color: text, stepSize: 30 },
+          grid: { color: grid }
+        },
+        y: {
+          beginAtZero: true,
+          title: { display: true, text: 'torrents/s', color: text },
+          ticks: { color: text },
+          grid: { color: grid }
+        }
+      }
+    }
+  });
+})();
+</script>
+<script>
+(function () {
+  if (typeof Chart === 'undefined') return;
+  Chart.defaults.color = '#cbd5e1';
+  Chart.defaults.borderColor = 'rgba(148,163,184,0.16)';
+  const grid = 'rgba(148,163,184,0.16)';
+  const text = '#cbd5e1';
+  const colors = ['#38bdf8', '#60a5fa', '#93c5fd', '#818cf8', '#a78bfa', '#f472b6', '#34d399', '#2dd4bf', '#facc15'];
   new Chart(document.getElementById('publicCompareChart'), {
     type: 'bar',
     data: {
@@ -275,11 +378,13 @@
       'Reddit r/homelab (200万/周)',
       'MagnetDB (5.75年)',
       'IEEE Sybil (32,768节点)',
-      '本机 120s 实测 (32.95)'
+      '本机 120s 实测 (32.95)',
+      '本机 5h 均速 (11.69)',
+      '本机 5h 末小时 (8.72)'
       ],
       datasets: [{
         label: 'torrents/s（对数刻度）',
-        data: [16.7, 1.4, 1.5, 3.3, 0.16, 13.5, 32.95],
+        data: [16.7, 1.4, 1.5, 3.3, 0.16, 13.5, 32.95, 11.69, 8.72],
         backgroundColor: colors,
         borderRadius: 5
       }]
@@ -318,8 +423,10 @@
 | Reddit r/homelab | 一周约 **200 万条** | ≈3.3 条/s | 社区长期运行数据 | — |
 | MagnetDB（arXiv 2501.09275） | magnetico **5.75 年 28,606,694 条** | ≈0.16 条/s（约 1.36 万条/天） | 长期平均，包含索引增长和运行波动 | https://arxiv.org/abs/2501.09275 |
 | IEEE DSC 2016《A Measurement Study on Mainline DHT and Magnet Link》 | **10 天 10,149,649 magnet link** | ≈13.5 条/s | 使用 **32,768 个 Sybil 节点被动接收 get_peers**（Sybil attack，非采样 crawler） | https://ieeexplore.ieee.org/document/7866102 |
+| 本项目 120s 实测（纯 crawl） | **3,954 条 / 120s** | **32.95 条/s（1,977 条/分）** | 1 vCPU / 512 MiB 单机，短时口径 | — |
+| 本项目 5h 超长实测（bench3, `3926850`） | **210,421 unique / 5h** | **11.69 条/s（701 条/分）**；末小时 **523 条/分（≈8.72 条/s）** | 同一 1 vCPU / 512 MiB 单机，去重饱和导致逐步衰减 | — |
 
-结论：本项目的 **28.41 条/s（1,704 条/分）** 在 1 vCPU / 512 MiB 单机、采样式 crawler 下，高于 bitmagnet FAQ 的 1,000 条/分上限；但这是 **11 分钟**短长跑，仍未到 MagnetDB 那种 5 年长期平均（~0.16/s）的稳态量级，需要更长时间观察。不同来源的硬件、网络、是否包含数据库/HTTP、节点策略和统计口径不同，不能直接当作严格基准复现。
+结论：本项目 **120s** 实测 **32.95 条/s（1,977 条/分）** 高于 bitmagnet FAQ 的 1,000 条/分上限；而 **5 小时超长实测**均速 **11.69 条/s（701 条/分）** 落在 FAQ 典型区间 **100–1,000 条/分**内，末小时为 **523 条/分**，5h 均速约 **42k/h**，高于作者自述约 5k/h。长期看新 hash 产出仍随去重饱和下降，尚不能达到 MagnetDB 那种 5.75 年长期平均（~0.16/s）的稳态量级；不同来源的硬件、网络、是否包含数据库/HTTP、节点策略和统计口径不同，不能直接当作严格基准复现。
 
 ## 注意事项
 

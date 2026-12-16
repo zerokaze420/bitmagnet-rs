@@ -4,8 +4,8 @@ Rust port of the bitmagnet-ng backend: DHT crawler, BEP 9 metadata fetching, Pos
 
 ## 性能测试与优化 / Benchmarks & Optimization
 
-- [性能测试（简体中文）](./benchmark.md) — 真实 DHT 测试条件、标准命令、120s 与 660s 长跑结果、公开数据对比
-- [Performance Testing (English)](./benchmark.en.md) — real-DHT test conditions, standard commands, 120s and 660s long-run results, public data comparison
+- [性能测试（简体中文）](./benchmark.md) — 真实 DHT 测试条件、标准命令、120s、660s 与 5 小时长跑结果、公开数据对比
+- [Performance Testing (English)](./benchmark.en.md) — real-DHT test conditions, standard commands, 120s, 660s and 5-hour long-run results, public data comparison
 - [优化历程与测试脚本（简体中文）](./optimization-history.md) — 优化里程碑、无效/回退方向、bench/观测脚本用法
 - [Optimization History & Benchmark Scripts (English)](./optimization-history.en.md) — optimization milestones, ineffective/rollback directions, bench and observation script usage
 
@@ -29,7 +29,12 @@ Rust port of the bitmagnet-ng backend: DHT crawler, BEP 9 metadata fetching, Pos
   <div class="chart-card wide">
     <h3>660s 长跑修复前后 / 660s long-run before vs after (torrents/s)</h3>
     <div class="chart-box"><canvas id="indexLongrunChart"></canvas></div>
-    <p class="chart-note">Before fix fell to 7.4 torrents/s; after fix stayed at 22–28 torrents/s.</p>
+    <p class="chart-note">Before fix fell to 7.4 torrents/s; within the 660s window after fix stayed at 22–28 torrents/s; see the 5-hour result below for longer-term decay.</p>
+  </div>
+  <div class="chart-card wide">
+    <h3>5 小时长跑：每 5 分钟平均吞吐 / 5-hour run: 5-minute average (torrents/s)</h3>
+    <div class="chart-box"><canvas id="indexLong5hChart"></canvas></div>
+    <p class="chart-note">210,421 unique torrents / 5h = 11.69 torrents/s (701/min); gradual decay from duplicate hash saturation, not sampling starvation.</p>
   </div>
 </div>
 <script src="https://cdn.jsdelivr.net/npm/chart.js"></script>
@@ -64,6 +69,27 @@ Rust port of the bitmagnet-ng backend: DHT crawler, BEP 9 metadata fetching, Pos
       responsive: true, maintainAspectRatio: false,
       plugins: { legend: { labels: { color: text } }, tooltip: { callbacks: { label: function (ctx) { return ctx.dataset.label + ': ' + ctx.parsed.y.toFixed(1) + ' torrents/s'; } } } },
       scales: { x: { title: { display: true, text: 'Bucket', color: text }, ticks: { color: text }, grid: { color: grid } }, y: { beginAtZero: true, title: { display: true, text: 'torrents/s', color: text }, ticks: { color: text }, grid: { color: grid } } }
+    }
+  });
+  new Chart(document.getElementById('indexLong5hChart'), {
+    type: 'line',
+    data: {
+      datasets: [{
+        label: 'torrents/s (5-minute average)',
+        data: [34.3,36.5,18.4,18.0,14.7,11.7,14.5,15.6,15.1,12.2,11.2,13.4,13.2,12.1,12.7,11.1,12.5,12.1,11.1,12.0,10.9,10.8,10.8,11.5,10.8,10.2,11.8,11.0,10.6,10.7,10.1,11.0,10.5,9.8,9.8,9.2,9.6,9.5,11.1,9.9,10.4,8.8,9.8,9.2,10.5,9.5,9.1,7.6,9.7,10.1,8.2,9.5,7.3,9.1,8.7,8.6,8.9,8.7,8.7,7.0].map(function (v, i) { return { x: (i + 1) * 5, y: v }; }),
+        borderColor: '#fbbf24',
+        backgroundColor: 'rgba(251,191,36,0.15)',
+        pointBackgroundColor: '#fbbf24',
+        pointRadius: 1.5,
+        borderWidth: 2,
+        tension: 0.2,
+        fill: false
+      }]
+    },
+    options: {
+      responsive: true, maintainAspectRatio: false,
+      plugins: { legend: { labels: { color: text } }, tooltip: { callbacks: { title: function (items) { return 'Minute ' + items[0].parsed.x; }, label: function (ctx) { return ctx.parsed.y.toFixed(2) + ' torrents/s'; } } } },
+      scales: { x: { type: 'linear', min: 0, max: 300, title: { display: true, text: 'Time (minutes)', color: text }, ticks: { color: text, stepSize: 30 }, grid: { color: grid } }, y: { beginAtZero: true, title: { display: true, text: 'torrents/s', color: text }, ticks: { color: text }, grid: { color: grid } } }
     }
   });
 })();

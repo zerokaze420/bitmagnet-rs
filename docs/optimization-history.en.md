@@ -34,7 +34,7 @@ The full application experienced a throughput drop after roughly 8–10 minutes 
   - KTable `NODES_K` 640→1280, growing the node pool from about 9k to about 13.9k.
   - Discovery flow checks whether KTable can accept a node before writing to the seen cache.
   - Sampling backpressure: batch drops 60→10 when queues become shallow.
-- **After fix (660s)**: 18,748 unique torrents, average **28.41 torrents/s (1,704 torrents/min)**, sustaining 22–28 torrents/s in the final buckets; CPU 57.7%, RSS 118 MB, peak 127.8 MB, no OOM/panic.
+- **After fix (660s)**: 18,748 unique torrents, average **28.41 torrents/s (1,704 torrents/min)**, sustaining 22–28 torrents/s within the 660s window; CPU 57.7%, RSS 118 MB, peak 127.8 MB, no OOM/panic. This result only covers the 660s window; a follow-up 30-minute validation dropped again at about t≈671s (29.7 → 7.8 torrents/s).
 
 See [benchmark.en.md](./benchmark.en.md#long-running-steady-state-test--660-seconds) for the full before/after per-minute buckets and comparison with public data.
 
@@ -48,6 +48,22 @@ See [benchmark.en.md](./benchmark.en.md#long-running-steady-state-test--660-seco
 .chart-note{color:#94a3b8;font-size:12px;margin:8px 0 0}
 @media(max-width:640px){.chart-box{height:260px}.chart-box.tall{height:320px}}
 </style>
+
+## 5-hour long run and follow-up fixes
+
+The 660s result does not represent long-term steady state. A follow-up 30-minute validation (bench2) dropped again at about t≈671s and was addressed in sequence:
+
+- `9278e59`: cap sampling interval/backoff, add sample claim leases, low-water fallback, and evict stale unproductive nodes.
+- `3926850`: fallback fills the full batch and adds per-tick sampling diagnostics.
+- `fa5c739`: node-pool refresh (10-minute stale TTL eviction, high-water gating, dedicated `find_node` semaphore with 40/s random-target discovery, bootstrap reseed every 5 minutes); **bench4 validation is still in progress at the time of this document update**.
+
+5-hour run (bench3 built from `3926850`, 18000s, 30s buckets):
+
+- **210,421 unique torrents** (duplicate 0), average **11.69 torrents/s = 701 torrents/min**, average CPU 32.6%, peak RSS 198.85 MB, network rx 16.26 GB (average 903 KB/s).
+- Hourly: 0–60min 17.95/s, 60–120min 11.74/s, 120–180min 10.44/s, 180–240min 9.58/s, 240–300min 8.71/s (523 torrents/min).
+- First 10 minutes peaked near 35.4 torrents/s and then slowly decayed; `sample_ok` stayed stable at 36–39/s (not sampling starvation), while `sample_hashes_new` fell 164→79/s and `ignored` rose 208→291/s, indicating dedup saturation limits new-hash output; KTable nodes declined 13.4k→9.8k.
+
+See [benchmark.en.md](./benchmark.en.md) for full hourly data, the 5-minute curve, internal counters, and public-data comparison.
 
 ## Optimization milestone chart
 

@@ -34,7 +34,7 @@
   - KTable `NODES_K` 640→1280，节点池约 9k→约 13.9k。
   - 发现流程先判断 KTable 可接收再写 seen 缓存。
   - 采样背压：队列变浅时采样批次 60→10。
-- **修复后（660s）**：18,748 unique torrents，均速 **28.41 条/s（1,704 条/分）**，末段保持 22–28 条/s 平稳；CPU 57.7%，RSS 118 MB，峰值 127.8 MB，无 OOM/panic。
+- **修复后（660s）**：18,748 unique torrents，均速 **28.41 条/s（1,704 条/分）**，在 660s 窗口内末段保持 22–28 条/s；CPU 57.7%，RSS 118 MB，峰值 127.8 MB，无 OOM/panic。该结果仅代表 660s 窗口，后续 30 分钟验证在约 t≈671s 再次出现断崖（29.7 → 7.8 条/s）。
 
 按分钟分桶的完整前后对比以及外部公开数据对比见 [benchmark.md](./benchmark.md#长跑steady-state测试--660-秒)。
 
@@ -48,6 +48,22 @@
 .chart-note{color:#94a3b8;font-size:12px;margin:8px 0 0}
 @media(max-width:640px){.chart-box{height:260px}.chart-box.tall{height:320px}}
 </style>
+
+## 5 小时长跑与后续修复
+
+660s 结果并不能代表长期稳态；后续 30 分钟验证（bench2）在 t≈671s 再次掉速，随后依次修复：
+
+- `9278e59`：限制采样 interval/backoff 上限、采样 claim lease、低水位 fallback 与旧无产节点淘汰。
+- `3926850`：fallback 补满完整 batch，并增加每 tick 采样诊断计数。
+- `fa5c739`：节点池换血（10 分钟 stale TTL 淘汰、高水位门控、`find_node` 独立信号量与 40/s 随机目标发现、bootstrap 5 分钟重播种）；**bench4 验证中，本文档更新时尚未完成**。
+
+5 小时长跑（bench3，`3926850` 构建，18000s，30s 桶）：
+
+- 总量 **210,421 unique torrents**（duplicate 0），均速 **11.69 条/s = 701 条/分**，CPU 平均 32.6%，峰值 RSS 198.85 MB，网络 rx 16.26 GB（均 903 KB/s）。
+- 每小时：0–60min 17.95/s、60–120min 11.74/s、120–180min 10.44/s、180–240min 9.58/s、240–300min 8.71/s（523 条/分）。
+- 前 10 分钟峰值约 35.4 条/s，随后缓慢下降；`sample_ok` 稳定 36–39/s（不是采样饿死），但 `sample_hashes_new` 164→79/s、`ignored` 208→291/s，说明新 hash 产出受去重饱和限制；KTable 节点 13.4k→9.8k。
+
+完整每小时数据、5 分钟曲线、内部指标与外部公开数据对比见 [benchmark.md](./benchmark.md)。
 
 ## 优化里程碑图表
 
