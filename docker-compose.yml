@@ -3,6 +3,7 @@ services:
     image: ghcr.io/zerokaze420/bitmagnet-rs:latest
     container_name: bitmagnet
     restart: unless-stopped
+    command: ["worker", "run", "--all"]
     ports:
       - "3333:3333"
       - "3334:3334/udp"
