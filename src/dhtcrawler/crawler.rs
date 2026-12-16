@@ -3,7 +3,10 @@ use crate::dhtcrawler::caches::{canonical_peer_addr, FailedPeersCache, SeenNodes
 use crate::dhtcrawler::config::CrawlerConfig;
 use crate::dhtcrawler::ignore_hashes::IgnoreHashes;
 use crate::protocol::dht::client::DhtClient;
-use crate::protocol::dht::ktable::{HashPeer, KTable, NodeOption, NodeSnapshot};
+use crate::protocol::dht::ktable::{
+    HashPeer, KTable, NodeOption, NodeSnapshot, MAX_SAMPLE_INTERVAL_SECS,
+    MIN_SAMPLE_INTERVAL_SECS,
+};
 use crate::protocol::dht::responder::Responder;
 use crate::protocol::dht::server::{ClientError, DhtServer};
 use crate::protocol::id::Id;
@@ -145,6 +148,7 @@ pub struct CrawlerCounters {
     metadata_retries_sent: AtomicU64,
     metadata_retry_success: AtomicU64,
     metadata_duplicate_skipped: AtomicU64,
+    nodes_evicted: AtomicU64,
 }
 
 #[derive(Clone, Debug, Default, serde::Serialize)]
@@ -190,6 +194,7 @@ pub struct CrawlerStats {
     pub metadata_retries_sent: u64,
     pub metadata_retry_success: u64,
     pub metadata_duplicate_skipped: u64,
+    pub nodes_evicted: u64,
 }
 
 impl CrawlerCounters {
@@ -237,6 +242,7 @@ impl CrawlerCounters {
             metadata_retries_sent: get(&self.metadata_retries_sent),
             metadata_retry_success: get(&self.metadata_retry_success),
             metadata_duplicate_skipped: get(&self.metadata_duplicate_skipped),
+            nodes_evicted: get(&self.nodes_evicted),
         }
     }
 }
@@ -477,6 +483,13 @@ fn start_loops(inner: Arc<Inner>, shutdown: CancellationToken) -> Vec<JoinHandle
             old_nodes_ping_loop(inner, shutdown).await;
         }));
     }
+    {
+        let inner = Arc::clone(&inner);
+        let shutdown = shutdown.clone();
+        handles.push(tokio::spawn(async move {
+            node_refresh_loop(inner, shutdown).await;
+        }));
+    }
     handles
 }
 
@@ -650,7 +663,8 @@ async fn sample_infohashes(inner: Arc<Inner>, node: NodeSnapshot) {
             } else {
                 res.interval as u64
             };
-            let interval = raw_interval.clamp(60, 6 * 60 * 60);
+            let interval =
+                raw_interval.clamp(MIN_SAMPLE_INTERVAL_SECS, MAX_SAMPLE_INTERVAL_SECS);
             let next = SystemTime::now() + Duration::from_secs(interval);
             inner.ktable.put_node(
                 node.id,
@@ -693,7 +707,10 @@ async fn sample_infohashes_loop(inner: Arc<Inner>, shutdown: CancellationToken) 
         let queued_pressure = inner.get_peers_tx.capacity() < 200
             || inner.metadata_tx.capacity() < 200;
         let batch = if queued_pressure { 10 } else { 60 };
-        let nodes = inner.ktable.get_nodes_for_sample_info_hashes(batch);
+        let fallback_floor = if queued_pressure { 3 } else { 20 };
+        let nodes = inner
+            .ktable
+            .claim_nodes_for_sample_info_hashes(batch, fallback_floor);
         for node in nodes {
             let Ok(permit) = inner.sample_sem.clone().try_acquire_owned() else {
                 inner.counters.node_sem_skipped.fetch_add(1, Ordering::Relaxed);
@@ -704,6 +721,23 @@ async fn sample_infohashes_loop(inner: Arc<Inner>, shutdown: CancellationToken) 
                 let _permit = permit;
                 sample_infohashes(inner, node).await;
             });
+        }
+    }
+}
+
+async fn node_refresh_loop(inner: Arc<Inner>, shutdown: CancellationToken) {
+    loop {
+        if sleep_or_shutdown(Duration::from_secs(2), &shutdown).await {
+            return;
+        }
+        if inner.ktable.node_count() > 4096 {
+            let dropped = inner.ktable.evict_unproductive_nodes(32);
+            if dropped > 0 {
+                inner
+                    .counters
+                    .nodes_evicted
+                    .fetch_add(dropped as u64, Ordering::Relaxed);
+            }
         }
     }
 }

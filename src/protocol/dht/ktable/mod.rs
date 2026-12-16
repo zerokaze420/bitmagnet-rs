@@ -10,6 +10,11 @@ const NODES_K: usize = 1280;
 const HASHES_K: usize = 80;
 const MAX_PEERS_PER_HASH: usize = 100;
 const HASH_TTL: Duration = Duration::from_secs(30 * 60);
+pub const MIN_SAMPLE_INTERVAL_SECS: u64 = 60;
+pub const MAX_SAMPLE_INTERVAL_SECS: u64 = 30 * 60;
+const MAX_NO_NEW_BACKOFF_SECS: u64 = MAX_SAMPLE_INTERVAL_SECS;
+const SAMPLE_CLAIM_LEASE: Duration = Duration::from_secs(15);
+const EVICT_MIN_SAMPLE_AGE: Duration = Duration::from_secs(60);
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct HashPeer {
@@ -69,6 +74,7 @@ struct Node {
     last_sampled_at: SystemTime,
     last_new_hash_at: SystemTime,
     no_new_samples: u32,
+    sample_claimed_until: SystemTime,
     drop_reason: Option<String>,
     bep51_support: ProtocolSupport,
     sampled_num: usize,
@@ -78,6 +84,16 @@ struct Node {
 }
 
 impl Node {
+    fn is_sample_candidate(&self, now: SystemTime) -> bool {
+        self.bep51_support != ProtocolSupport::No
+            && self.next_sample_at <= now
+            && self.sample_claimed_until <= now
+            && now
+                .duration_since(self.last_responded_at)
+                .map(|d| d >= Duration::from_secs(1))
+                .unwrap_or(false)
+    }
+
     fn new(id: Id, addr: SocketAddr) -> Self {
         Self {
             id,
@@ -86,6 +102,7 @@ impl Node {
             last_sampled_at: UNKNOWN_TIME,
             last_new_hash_at: UNKNOWN_TIME,
             no_new_samples: 0,
+            sample_claimed_until: UNKNOWN_TIME,
             drop_reason: None,
             bep51_support: ProtocolSupport::Unknown,
             sampled_num: 0,
@@ -115,12 +132,13 @@ impl Node {
                 self.total_num += total_num;
                 let now = SystemTime::now();
                 self.last_sampled_at = now;
+                self.sample_claimed_until = UNKNOWN_TIME;
                 if discovered_num == 0 {
                     self.no_new_samples = self.no_new_samples.saturating_add(1);
                     let shift = self.no_new_samples.saturating_sub(1).min(4);
                     let backoff_secs = 300u64
                         .saturating_mul(1u64 << shift)
-                        .min(6 * 60 * 60);
+                        .min(MAX_NO_NEW_BACKOFF_SECS);
                     let floor = now + Duration::from_secs(backoff_secs);
                     if next_sample_time < floor {
                         next_sample_time = floor;
@@ -128,10 +146,14 @@ impl Node {
                 } else {
                     self.no_new_samples = 0;
                     self.last_new_hash_at = now;
-                    let floor = now + Duration::from_secs(60);
+                    let floor = now + Duration::from_secs(MIN_SAMPLE_INTERVAL_SECS);
                     if next_sample_time < floor {
                         next_sample_time = floor;
                     }
+                }
+                let max_next = now + Duration::from_secs(MAX_SAMPLE_INTERVAL_SECS);
+                if next_sample_time > max_next {
+                    next_sample_time = max_next;
                 }
                 self.next_sample_at = next_sample_time;
             }
@@ -435,6 +457,99 @@ impl KTable {
         candidates
     }
 
+    pub fn claim_nodes_for_sample_info_hashes(
+        &self,
+        limit: usize,
+        fallback_floor: usize,
+    ) -> Vec<NodeSnapshot> {
+        if limit == 0 {
+            return Vec::new();
+        }
+        let now = SystemTime::now();
+        let mut inner = self.write();
+        let mut eligible: Vec<Id> = inner
+            .nodes
+            .iter()
+            .filter(|(_, node)| node.is_sample_candidate(now))
+            .map(|(id, _)| *id)
+            .collect();
+        eligible.sort_by_key(|id| {
+            inner
+                .nodes
+                .get(id)
+                .map(|node| node.next_sample_at)
+                .unwrap_or(UNKNOWN_TIME)
+        });
+        eligible.truncate(limit);
+        let mut selected = eligible;
+        let selected_set: HashSet<Id> = selected.iter().copied().collect();
+        if selected.len() < fallback_floor {
+            let mut future: Vec<(Id, SystemTime)> = inner
+                .nodes
+                .iter()
+                .filter(|(id, node)| {
+                    !selected_set.contains(id)
+                        && node.bep51_support != ProtocolSupport::No
+                        && node.sample_claimed_until <= now
+                        && now
+                            .duration_since(node.last_responded_at)
+                            .map(|d| d >= Duration::from_secs(1))
+                            .unwrap_or(false)
+                        && node.next_sample_at > now
+                })
+                .map(|(id, node)| (*id, node.next_sample_at))
+                .collect();
+            future.sort_by_key(|(_, next)| *next);
+            let need = fallback_floor
+                .saturating_sub(selected.len())
+                .min(limit.saturating_sub(selected.len()));
+            for (id, _) in future.into_iter().take(need) {
+                selected.push(id);
+            }
+        }
+        let mut snapshots = Vec::with_capacity(selected.len());
+        let claim_until = now + SAMPLE_CLAIM_LEASE;
+        for id in selected {
+            if let Some(node) = inner.nodes.get_mut(&id) {
+                let mut snapshot = node.snapshot();
+                snapshot.next_sample_at = now;
+                node.sample_claimed_until = claim_until;
+                snapshots.push(snapshot);
+            }
+        }
+        snapshots
+    }
+
+    pub fn evict_unproductive_nodes(&self, max_to_drop: usize) -> usize {
+        if max_to_drop == 0 {
+            return 0;
+        }
+        let now = SystemTime::now();
+        let mut inner = self.write();
+        let mut candidates: Vec<(Id, u32, SystemTime)> = inner
+            .nodes
+            .iter()
+            .filter(|(_, node)| {
+                node.no_new_samples >= 1
+                    && now
+                        .duration_since(node.last_sampled_at)
+                        .map(|age| age >= EVICT_MIN_SAMPLE_AGE)
+                        .unwrap_or(false)
+            })
+            .map(|(id, node)| (*id, node.no_new_samples, node.last_sampled_at))
+            .collect();
+        candidates.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.2.cmp(&b.2)));
+        let mut dropped = 0usize;
+        for (id, _, _) in candidates.into_iter().take(max_to_drop) {
+            if let Some(node) = inner.nodes.remove(&id) {
+                inner.unregister_peer_addr(canonical_ip(node.addr.ip()));
+                inner.nodes_btree.drop(id.0);
+                dropped += 1;
+            }
+        }
+        dropped
+    }
+
     pub fn filter_known_addrs(&self, addrs: &[IpAddr]) -> Vec<IpAddr> {
         let inner = self.read();
         addrs
@@ -656,4 +771,90 @@ mod tests {
         );
         assert!(kt.get_nodes_for_sample_info_hashes(10).is_empty());
     }
+    #[test]
+    fn sample_claim_falls_back_when_pool_future_and_caps_backoff() {
+        let kt = KTable::new(Id([0x05; 20]));
+        let now = SystemTime::now();
+        for i in 0..4u8 {
+            let id = Id([0x10 + i; 20]);
+            kt.put_node(
+                id,
+                addr(8, 8, 8, i + 1),
+                &[
+                    NodeOption::Responded,
+                    NodeOption::Bep51Support(true),
+                    NodeOption::SampleInfoHashesRes {
+                        discovered_num: 0,
+                        total_num: 10,
+                        next_sample_time: now + Duration::from_secs(6 * 60 * 60),
+                    },
+                ],
+            );
+        }
+        {
+            let mut inner = kt.write();
+            let max_next = SystemTime::now() + Duration::from_secs(MAX_SAMPLE_INTERVAL_SECS + 2);
+            for node in inner.nodes.values_mut() {
+                node.last_responded_at = now - Duration::from_secs(10);
+                assert_eq!(node.no_new_samples, 1);
+                assert!(node.next_sample_at <= max_next);
+            }
+        }
+        let first = kt.claim_nodes_for_sample_info_hashes(10, 2);
+        assert_eq!(first.len(), 2);
+        let second = kt.claim_nodes_for_sample_info_hashes(10, 2);
+        assert_eq!(second.len(), 2);
+        assert!(first
+            .iter()
+            .all(|a| second.iter().all(|b| a.id != b.id)));
+        assert!(kt.claim_nodes_for_sample_info_hashes(10, 2).is_empty());
+    }
+
+    #[test]
+    fn evicts_only_old_unproductive_sampled_nodes() {
+        let kt = KTable::new(Id([0x06; 20]));
+        let now = SystemTime::now();
+        let stale_id = Id([0x21; 20]);
+        let productive_id = Id([0x22; 20]);
+        kt.put_node(
+            stale_id,
+            addr(8, 8, 9, 1),
+            &[
+                NodeOption::Responded,
+                NodeOption::Bep51Support(true),
+                NodeOption::SampleInfoHashesRes {
+                    discovered_num: 0,
+                    total_num: 10,
+                    next_sample_time: now + Duration::from_secs(300),
+                },
+            ],
+        );
+        kt.put_node(
+            productive_id,
+            addr(8, 8, 9, 2),
+            &[
+                NodeOption::Responded,
+                NodeOption::Bep51Support(true),
+                NodeOption::SampleInfoHashesRes {
+                    discovered_num: 5,
+                    total_num: 10,
+                    next_sample_time: now + Duration::from_secs(300),
+                },
+            ],
+        );
+        {
+            let mut inner = kt.write();
+            for id in [stale_id, productive_id] {
+                if let Some(node) = inner.nodes.get_mut(&id) {
+                    node.last_sampled_at = now - Duration::from_secs(120);
+                }
+            }
+        }
+        assert_eq!(kt.evict_unproductive_nodes(10), 1);
+        assert_eq!(kt.node_count(), 1);
+        let inner = kt.read();
+        assert!(inner.nodes.contains_key(&productive_id));
+        assert!(!inner.nodes.contains_key(&stale_id));
+    }
+
 }
