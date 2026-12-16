@@ -10,6 +10,8 @@ RUN apk add --no-cache musl-dev gcc g++
 WORKDIR /src
 COPY Cargo.toml Cargo.lock build.rs ./
 COPY src ./src
+COPY benches ./benches
+COPY tests ./tests
 COPY migrations ./migrations
 COPY graphql ./graphql
 COPY assets ./assets
