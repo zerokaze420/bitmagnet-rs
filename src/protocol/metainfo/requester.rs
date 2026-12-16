@@ -217,9 +217,12 @@ where
     rw.write_all(b"\x00\x00\x00\x1a\x14\x00d1:md11:ut_metadatai1eee")
         .await?;
     let mut ignored = 0usize;
-    let message = read_ex_message(rw, &mut ignored).await?.ok_or_else(|| {
-        RequesterError::ExtensionHandshake("too many non-extension messages".into())
-    })?;
+    let mut message = Vec::with_capacity(512);
+    if !read_ex_message_into(rw, &mut ignored, &mut message).await? {
+        return Err(RequesterError::ExtensionHandshake(
+            "too many non-extension messages".into(),
+        ));
+    }
     if message.len() < 2 || message[1] != 0 {
         return Err(RequesterError::ExtensionHandshake(
             "first extension message is not an extension handshake".into(),
@@ -337,24 +340,21 @@ where
     let mut received = vec![false; num_pieces];
     let mut received_count = 0usize;
     let mut ignored = 0usize;
+    let mut message = Vec::with_capacity(METADATA_PIECE_SIZE + 128);
 
     while received_count < num_pieces {
-        let message = read_um_message(r, &mut ignored)
-            .await?
-            .ok_or_else(|| RequesterError::Metadata("too many non-ut_metadata messages".into()))?;
-        if message.len() < 2 {
+        if !read_um_message_into(r, &mut ignored, &mut message).await? {
             return Err(RequesterError::Metadata(
-                "extension message too short".into(),
+                "too many non-ut_metadata messages".into(),
             ));
+        }
+        if message.len() < 2 {
+            return Err(RequesterError::Metadata("extension message too short".into()));
         }
         let (value, end) = decode_value(&message[2..])?;
         let dict = match value {
             Value::Dict(d) => d,
-            _ => {
-                return Err(RequesterError::Metadata(
-                    "extension dict is not a dict".into(),
-                ))
-            }
+            _ => return Err(RequesterError::Metadata("extension dict is not a dict".into())),
         };
         let msg_type = dict_get_i64(&dict, "msg_type")
             .ok_or_else(|| RequesterError::Metadata("missing msg_type".into()))?;
@@ -364,9 +364,7 @@ where
         if msg_type != 1 {
             ignored += 1;
             if ignored > MAX_IGNORED_MESSAGES {
-                return Err(RequesterError::Metadata(
-                    "too many non-data metadata messages".into(),
-                ));
+                return Err(RequesterError::Metadata("too many non-data metadata messages".into()));
             }
             continue;
         }
@@ -399,47 +397,48 @@ where
     Ok(metadata)
 }
 
-async fn read_um_message<R>(
+async fn read_um_message_into<R>(
     r: &mut R,
     ignored: &mut usize,
-) -> Result<Option<Vec<u8>>, RequesterError>
+    out: &mut Vec<u8>,
+) -> Result<bool, RequesterError>
 where
     R: AsyncRead + Unpin,
 {
     loop {
         if *ignored > MAX_IGNORED_MESSAGES {
-            return Ok(None);
+            return Ok(false);
         }
-        let Some(message) = read_ex_message(r, ignored).await? else {
-            return Ok(None);
-        };
-        if message.len() >= 2 && message[1] == 0x01 {
-            return Ok(Some(message));
+        if !read_ex_message_into(r, ignored, out).await? {
+            return Ok(false);
+        }
+        if out.len() >= 2 && out[1] == 0x01 {
+            return Ok(true);
         }
         *ignored += 1;
     }
 }
 
-async fn read_ex_message<R>(
+async fn read_ex_message_into<R>(
     r: &mut R,
     ignored: &mut usize,
-) -> Result<Option<Vec<u8>>, RequesterError>
+    out: &mut Vec<u8>,
+) -> Result<bool, RequesterError>
 where
     R: AsyncRead + Unpin,
 {
     loop {
         if *ignored > MAX_IGNORED_MESSAGES {
-            return Ok(None);
+            return Ok(false);
         }
-        let (message, is_extended) = read_message(r).await?;
-        if is_extended && message.len() >= 2 {
-            return Ok(Some(message));
+        if read_message_into(r, out).await? && out.len() >= 2 {
+            return Ok(true);
         }
         *ignored += 1;
     }
 }
 
-async fn read_message<R>(r: &mut R) -> Result<(Vec<u8>, bool), RequesterError>
+async fn read_message_into<R>(r: &mut R, out: &mut Vec<u8>) -> Result<bool, RequesterError>
 where
     R: AsyncRead + Unpin,
 {
@@ -447,7 +446,7 @@ where
     r.read_exact(&mut len_bytes).await?;
     let length = u32::from_be_bytes(len_bytes) as usize;
     if length == 0 {
-        return Ok((Vec::new(), false));
+        return Ok(false);
     }
     if length > MAX_METADATA_SIZE {
         return Err(RequesterError::Metadata(
@@ -466,19 +465,20 @@ where
                 remaining -= take;
             }
         }
-        return Ok((Vec::new(), false));
+        return Ok(false);
     }
     if length > MAX_EXTENSION_MESSAGE_SIZE {
         return Err(RequesterError::Metadata(
             "extension message exceeds maximum allowed size".into(),
         ));
     }
-    let mut message = vec![0u8; length];
-    message[0] = msg_id[0];
+    out.clear();
+    out.resize(length, 0);
+    out[0] = msg_id[0];
     if length > 1 {
-        r.read_exact(&mut message[1..]).await?;
+        r.read_exact(&mut out[1..]).await?;
     }
-    Ok((message, true))
+    Ok(true)
 }
 
 #[cfg(test)]

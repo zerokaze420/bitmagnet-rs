@@ -69,7 +69,7 @@ struct Inner {
     socket: Arc<UdpSocket>,
     responder: Arc<Responder>,
     config: ServerConfig,
-    pending: Mutex<HashMap<(SocketAddr, Vec<u8>), oneshot::Sender<RecvMsg>>>,
+    pending: Mutex<HashMap<(SocketAddr, [u8; 2]), oneshot::Sender<RecvMsg>>>,
     counter: AtomicU16,
     started: AtomicBool,
 }
@@ -165,12 +165,12 @@ impl DhtServer {
         let (tx, rx) = oneshot::channel();
         {
             let mut pending = self.inner.pending.lock().unwrap_or_else(|e| e.into_inner());
-            pending.insert((addr, key_t.clone()), tx);
+            pending.insert((addr, key_t), tx);
         }
         let msg = Msg {
             q: Some(method.to_string()),
             a: Some(args),
-            t: key_t.clone(),
+            t: key_t.to_vec(),
             y: Y_QUERY.to_string(),
             ..Default::default()
         };
@@ -178,14 +178,14 @@ impl DhtServer {
             .encode()
             .map_err(|e| ClientError::Bencode(e.to_string()))?;
         if let Err(err) = self.inner.socket.send_to(&encoded, addr).await {
-            self.inner.remove_pending(&addr, &key_t);
+            self.inner.remove_pending(&addr, key_t);
             return Err(ClientError::Io(err));
         }
         match tokio::time::timeout(timeout, rx).await {
             Ok(Ok(res)) => Ok(res),
             Ok(Err(_)) => Err(ClientError::NotStarted),
             Err(_) => {
-                self.inner.remove_pending(&addr, &key_t);
+                self.inner.remove_pending(&addr, key_t);
                 Err(ClientError::Timeout)
             }
         }
@@ -193,19 +193,19 @@ impl DhtServer {
 }
 
 impl Inner {
-    fn remove_pending(&self, addr: &SocketAddr, t: &[u8]) {
+    fn remove_pending(&self, addr: &SocketAddr, t: [u8; 2]) {
         self.pending
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .remove(&(*addr, t.to_vec()));
+            .remove(&(*addr, t));
     }
 
-    async fn next_transaction_id(&self, addr: &SocketAddr) -> Result<Vec<u8>, ClientError> {
+    async fn next_transaction_id(&self, addr: &SocketAddr) -> Result<[u8; 2], ClientError> {
         for _ in 0..65536 {
             let id = self.counter.fetch_add(1, Ordering::Relaxed);
-            let t = id.to_be_bytes().to_vec();
+            let t = id.to_be_bytes();
             let pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
-            if !pending.contains_key(&(*addr, t.clone())) {
+            if !pending.contains_key(&(*addr, t)) {
                 return Ok(t);
             }
         }
@@ -220,13 +220,14 @@ async fn run_server(inner: Arc<Inner>) -> std::io::Result<()> {
         let inner = Arc::clone(&inner);
         let rx = Arc::clone(&rx);
         tokio::spawn(async move {
+            let mut encode_buf = Vec::with_capacity(512);
             loop {
                 let recv = {
                     let mut guard = rx.lock().await;
                     guard.recv().await
                 };
                 let Some(recv) = recv else { break };
-                handle_query(inner.as_ref(), recv).await;
+                handle_query(inner.as_ref(), recv, &mut encode_buf).await;
             }
         });
     }
@@ -263,18 +264,20 @@ async fn run_server(inner: Arc<Inner>) -> std::io::Result<()> {
                 }
             }
             Y_RESPONSE | Y_ERROR => {
-                let t = msg.t.clone();
-                let tx = inner
-                    .pending
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .remove(&(from, t));
-                if let Some(tx) = tx {
-                    let recv = RecvMsg {
-                        msg,
-                        from: NodeAddr::from_socket_addr(from),
-                    };
-                    let _ = tx.send(recv);
+                if msg.t.len() == 2 {
+                    let t = [msg.t[0], msg.t[1]];
+                    let tx = inner
+                        .pending
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .remove(&(from, t));
+                    if let Some(tx) = tx {
+                        let recv = RecvMsg {
+                            msg,
+                            from: NodeAddr::from_socket_addr(from),
+                        };
+                        let _ = tx.send(recv);
+                    }
                 }
             }
             _ => {}
@@ -282,7 +285,7 @@ async fn run_server(inner: Arc<Inner>) -> std::io::Result<()> {
     }
 }
 
-async fn handle_query(inner: &Inner, recv: RecvMsg) {
+async fn handle_query(inner: &Inner, recv: RecvMsg, encode_buf: &mut Vec<u8>) {
     let t = recv.msg.t.clone();
     let result = inner.responder.respond(&recv);
     let res = match result {
@@ -299,16 +302,13 @@ async fn handle_query(inner: &Inner, recv: RecvMsg) {
             ..Default::default()
         },
     };
-    let encoded = match res.encode() {
-        Ok(bytes) => bytes,
-        Err(err) => {
-            debug!(error = %err, "could not encode dht response");
-            return;
-        }
-    };
+    if let Err(err) = res.encode_into(encode_buf) {
+        debug!(error = %err, "could not encode dht response");
+        return;
+    }
     if let Err(err) = inner
         .socket
-        .send_to(&encoded, recv.from.to_socket_addr())
+        .send_to(encode_buf, recv.from.to_socket_addr())
         .await
     {
         debug!(error = %err, "could not send dht response");

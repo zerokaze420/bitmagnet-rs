@@ -19,8 +19,12 @@ pub fn xor(a: &NodeId, b: &NodeId) -> NodeId {
     out
 }
 
-pub fn bits_of(id: &NodeId) -> Vec<bool> {
-    (0..160).map(|i| get_bit(id, i)).collect()
+pub fn bits_of(id: &NodeId) -> [bool; 160] {
+    let mut out = [false; 160];
+    for (i, slot) in out.iter_mut().enumerate() {
+        *slot = get_bit(id, i);
+    }
+    out
 }
 
 fn leading_zeros_bits(bits: &[bool]) -> usize {
@@ -28,7 +32,12 @@ fn leading_zeros_bits(bits: &[bool]) -> usize {
 }
 
 fn leading_zeros(id: &NodeId) -> usize {
-    bits_of(id).iter().position(|b| *b).unwrap_or(160)
+    for (i, byte) in id.iter().enumerate() {
+        if *byte != 0 {
+            return i * 8 + byte.leading_zeros() as usize;
+        }
+    }
+    160
 }
 
 fn bits_cmp(a: &[bool], b: &[bool]) -> i32 {
@@ -395,9 +404,8 @@ impl Btree {
         }
         let bucket = self.bucket_of(&xor);
         if self.bucket_counts[bucket] >= self.k {
-            if !self.splitting_enabled
-                || self.node.count_closer_than_subpath(&bits_of(&xor)) >= self.k
-            {
+            let bits = bits_of(&xor);
+            if !self.splitting_enabled || self.node.count_closer_than_subpath(&bits) >= self.k {
                 return PutResult::Rejected;
             }
         }
@@ -428,9 +436,8 @@ impl Btree {
 
     pub fn closest(&self, id: &NodeId, count: usize) -> Vec<NodeId> {
         let target_xor = xor(id, &self.origin);
-        let xors = self
-            .node
-            .xors_closest_to_subpath(&bits_of(&target_xor), count);
+        let target_bits = bits_of(&target_xor);
+        let xors = self.node.xors_closest_to_subpath(&target_bits, count);
         xors.into_iter().map(|x| xor(&x, &self.origin)).collect()
     }
 
@@ -438,7 +445,9 @@ impl Btree {
     pub fn furthest(&self, threshold_id: &NodeId) -> Option<NodeId> {
         let threshold_xor = xor(threshold_id, &self.origin);
         let xor_val = self.node.furthest_xor()?;
-        if bits_cmp(&bits_of(&xor_val), &bits_of(&threshold_xor)) <= 0 {
+        let a = bits_of(&xor_val);
+        let b = bits_of(&threshold_xor);
+        if bits_cmp(&a, &b) <= 0 {
             return None;
         }
         Some(xor(&xor_val, &self.origin))

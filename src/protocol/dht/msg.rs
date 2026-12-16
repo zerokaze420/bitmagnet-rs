@@ -1,10 +1,6 @@
 use super::error::KrpcError;
 use super::scrape::ScrapeBloomFilter;
 use crate::protocol::id::Id;
-use bendy::decoding::{Decoder, FromBencode};
-use bendy::encoding::Encoder;
-use bendy::value::Value;
-use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::fmt;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
@@ -33,15 +29,19 @@ impl NodeAddr {
 
     pub fn encode_binary(&self) -> Vec<u8> {
         let mut out = Vec::with_capacity(18);
+        self.write_binary(&mut out);
+        out
+    }
+
+    fn write_binary(&self, out: &mut Vec<u8>) {
         match self.ip {
             IpAddr::V4(ip) => out.extend_from_slice(&ip.octets()),
             IpAddr::V6(ip) => out.extend_from_slice(&ip.octets()),
         }
         out.extend_from_slice(&self.port.to_be_bytes());
-        out
     }
 
-    pub fn decode_binary(bytes: &[u8]) -> Result<Self, MsgError> {
+    pub fn decode_binary(bytes: &[u8]) -> DhtResult<Self> {
         match bytes.len() {
             6 => {
                 let ip = Ipv4Addr::new(bytes[0], bytes[1], bytes[2], bytes[3]);
@@ -87,11 +87,11 @@ impl NodeInfo {
     pub fn encode_binary(&self) -> Vec<u8> {
         let mut out = Vec::with_capacity(38);
         out.extend_from_slice(&self.id.0);
-        out.extend_from_slice(&self.addr.encode_binary());
+        self.addr.write_binary(&mut out);
         out
     }
 
-    pub fn decode_binary(bytes: &[u8]) -> Result<Self, MsgError> {
+    pub fn decode_binary(bytes: &[u8]) -> DhtResult<Self> {
         if bytes.len() != 26 && bytes.len() != 38 {
             return Err(MsgError::InvalidLength(format!(
                 "invalid node info length: {}",
@@ -111,36 +111,6 @@ pub enum BencodeValue {
     Integer(i64),
     List(Vec<BencodeValue>),
     Dict(BTreeMap<Vec<u8>, BencodeValue>),
-}
-
-impl BencodeValue {
-    fn from_bendy(value: Value<'_>) -> Self {
-        match value {
-            Value::Bytes(b) => BencodeValue::Bytes(b.into_owned()),
-            Value::Integer(i) => BencodeValue::Integer(i),
-            Value::List(items) => {
-                BencodeValue::List(items.into_iter().map(Self::from_bendy).collect())
-            }
-            Value::Dict(map) => BencodeValue::Dict(
-                map.into_iter()
-                    .map(|(k, v)| (k.into_owned(), Self::from_bendy(v)))
-                    .collect(),
-            ),
-        }
-    }
-
-    fn to_bendy(&self) -> Value<'static> {
-        match self {
-            BencodeValue::Bytes(b) => Value::Bytes(Cow::Owned(b.clone())),
-            BencodeValue::Integer(i) => Value::Integer(*i),
-            BencodeValue::List(items) => Value::List(items.iter().map(Self::to_bendy).collect()),
-            BencodeValue::Dict(map) => Value::Dict(
-                map.iter()
-                    .map(|(k, v)| (Cow::Owned(k.clone()), v.to_bendy()))
-                    .collect(),
-            ),
-        }
-    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -200,6 +170,27 @@ pub struct Return {
     pub k: Option<[u8; 32]>,
     pub sig: Option<[u8; 64]>,
     pub seq: Option<i64>,
+}
+
+impl Default for Return {
+    fn default() -> Self {
+        Self {
+            id: Id::ZERO,
+            nodes: Vec::new(),
+            nodes6: Vec::new(),
+            token: None,
+            values: Vec::new(),
+            bfsd: None,
+            bfpe: None,
+            interval: None,
+            num: None,
+            samples: None,
+            v: None,
+            k: None,
+            sig: None,
+            seq: None,
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -267,368 +258,330 @@ pub enum MsgError {
     MissingField(String),
 }
 
-fn dict_val<'a, 'b>(dict: &'a BTreeMap<Vec<u8>, Value<'b>>, key: &str) -> Option<&'a Value<'b>> {
-    dict.get(key.as_bytes())
+type DhtResult<T> = std::result::Result<T, MsgError>;
+
+struct Parser<'a> {
+    buf: &'a [u8],
+    pos: usize,
 }
 
-fn take_dict(value: Value<'_>) -> Result<BTreeMap<Vec<u8>, Value<'static>>, MsgError> {
-    match value {
-        Value::Dict(dict) => Ok(dict
-            .into_iter()
-            .map(|(k, v)| (k.into_owned(), v.into_owned()))
-            .collect()),
-        other => Err(MsgError::UnexpectedType(format!(
-            "expected dict, got {other:?}"
-        ))),
-    }
-}
-
-fn value_bytes(value: &Value<'_>) -> Result<Vec<u8>, MsgError> {
-    match value {
-        Value::Bytes(b) => Ok(b.to_vec()),
-        other => Err(MsgError::UnexpectedType(format!(
-            "expected bytes, got {other:?}"
-        ))),
-    }
-}
-
-fn value_string(value: &Value<'_>) -> Result<String, MsgError> {
-    let bytes = value_bytes(value)?;
-    String::from_utf8(bytes).map_err(|e| MsgError::UnexpectedType(e.to_string()))
-}
-
-fn value_int(value: &Value<'_>) -> Result<i64, MsgError> {
-    match value {
-        Value::Integer(i) => Ok(*i),
-        other => Err(MsgError::UnexpectedType(format!(
-            "expected integer, got {other:?}"
-        ))),
-    }
-}
-
-fn value_list(value: &Value<'_>) -> Result<Vec<Value<'static>>, MsgError> {
-    match value {
-        Value::List(items) => Ok(items.clone().into_iter().map(|v| v.into_owned()).collect()),
-        other => Err(MsgError::UnexpectedType(format!(
-            "expected list, got {other:?}"
-        ))),
-    }
-}
-
-fn value_id(value: &Value<'_>) -> Result<Id, MsgError> {
-    let bytes = value_bytes(value)?;
-    Id::from_byte_slice(&bytes).map_err(|e| MsgError::InvalidId(e.to_string()))
-}
-
-fn value_fixed<const N: usize>(value: &Value<'_>, name: &str) -> Result<[u8; N], MsgError> {
-    let bytes = value_bytes(value)?;
-    bytes
-        .try_into()
-        .map_err(|_| MsgError::InvalidLength(format!("{name} must be {N} bytes")))
-}
-
-fn value_bencode(value: &Value<'_>) -> BencodeValue {
-    BencodeValue::from_bendy(value.clone())
-}
-
-fn bytes_value(bytes: impl Into<Vec<u8>>) -> Value<'static> {
-    Value::Bytes(Cow::Owned(bytes.into()))
-}
-
-fn str_value(s: impl AsRef<str>) -> Value<'static> {
-    bytes_value(s.as_ref().as_bytes().to_vec())
-}
-
-impl Default for Return {
-    fn default() -> Self {
-        Self {
-            id: Id::ZERO,
-            nodes: Vec::new(),
-            nodes6: Vec::new(),
-            token: None,
-            values: Vec::new(),
-            bfsd: None,
-            bfpe: None,
-            interval: None,
-            num: None,
-            samples: None,
-            v: None,
-            k: None,
-            sig: None,
-            seq: None,
-        }
-    }
-}
-
-impl MsgArgs {
-    fn to_value(&self) -> Value<'static> {
-        let mut map: BTreeMap<Cow<'static, [u8]>, Value<'static>> = BTreeMap::new();
-        let mut put = |k: &'static str, v: Value<'static>| {
-            map.insert(Cow::Owned(k.as_bytes().to_vec()), v);
-        };
-        put("id", bytes_value(self.id.0.to_vec()));
-        if let Some(ih) = self.info_hash.filter(|v| !v.is_zero()) {
-            put("info_hash", bytes_value(ih.0.to_vec()));
-        }
-        if let Some(t) = self.target.filter(|v| !v.is_zero()) {
-            put("target", bytes_value(t.0.to_vec()));
-        }
-        if !self.token.is_empty() {
-            put("token", bytes_value(self.token.clone()));
-        }
-        if let Some(port) = self.port {
-            put("port", Value::Integer(port));
-        }
-        if self.implied_port {
-            put("implied_port", Value::Integer(1));
-        }
-        if !self.want.is_empty() {
-            put(
-                "want",
-                Value::List(self.want.iter().map(str_value).collect()),
-            );
-        }
-        if self.noseed != 0 {
-            put("noseed", Value::Integer(self.noseed));
-        }
-        if self.scrape != 0 {
-            put("scrape", Value::Integer(self.scrape));
-        }
-        if let Some(v) = &self.v {
-            put("v", v.to_bendy());
-        }
-        if let Some(seq) = self.seq {
-            put("seq", Value::Integer(seq));
-        }
-        if let Some(cas) = self.cas.filter(|v| *v != 0) {
-            put("cas", Value::Integer(cas));
-        }
-        if let Some(k) = self.k {
-            put("k", bytes_value(k.to_vec()));
-        }
-        if let Some(salt) = &self.salt {
-            if !salt.is_empty() {
-                put("salt", bytes_value(salt.clone()));
-            }
-        }
-        if let Some(sig) = self.sig {
-            put("sig", bytes_value(sig.to_vec()));
-        }
-        Value::Dict(map)
+impl<'a> Parser<'a> {
+    fn new(buf: &'a [u8]) -> Self {
+        Self { buf, pos: 0 }
     }
 
-    fn from_dict(dict: &BTreeMap<Vec<u8>, Value<'static>>) -> Result<Self, MsgError> {
-        let mut args = MsgArgs::default();
-        if let Some(v) = dict_val(dict, "id") {
-            args.id = value_id(v)?;
+    fn peek(&self) -> Option<u8> {
+        self.buf.get(self.pos).copied()
+    }
+
+    fn expect(&mut self, byte: u8) -> DhtResult<()> {
+        if self.peek() == Some(byte) {
+            self.pos += 1;
+            Ok(())
         } else {
-            return Err(MsgError::MissingField("a.id".to_string()));
+            Err(MsgError::Bencode(format!(
+                "expected '{}' at offset {}",
+                byte as char, self.pos
+            )))
         }
-        if let Some(v) = dict_val(dict, "info_hash") {
-            if !matches!(v, Value::Bytes(b) if b.is_empty()) {
-                args.info_hash = Some(value_id(v)?);
+    }
+
+    fn read_i64(&mut self) -> DhtResult<i64> {
+        self.expect(b'i')?;
+        let start = self.pos;
+        while let Some(&b) = self.buf.get(self.pos) {
+            if b == b'e' {
+                let s = std::str::from_utf8(&self.buf[start..self.pos])
+                    .map_err(|e| MsgError::Bencode(e.to_string()))?;
+                self.pos += 1;
+                return s
+                    .parse::<i64>()
+                    .map_err(|e| MsgError::Bencode(e.to_string()));
+            }
+            if !(b == b'-' || b.is_ascii_digit()) {
+                return Err(MsgError::Bencode("invalid integer".to_string()));
+            }
+            self.pos += 1;
+        }
+        Err(MsgError::Bencode("unterminated integer".to_string()))
+    }
+
+    fn read_bytes(&mut self) -> DhtResult<&'a [u8]> {
+        let start = self.pos;
+        while let Some(&b) = self.buf.get(self.pos) {
+            if b == b':' {
+                let s = std::str::from_utf8(&self.buf[start..self.pos])
+                    .map_err(|e| MsgError::Bencode(e.to_string()))?;
+                let len: usize = s
+                    .parse()
+                    .map_err(|e: std::num::ParseIntError| MsgError::Bencode(e.to_string()))?;
+                self.pos += 1;
+                let end = self
+                    .pos
+                    .checked_add(len)
+                    .ok_or_else(|| MsgError::Bencode("length overflow".to_string()))?;
+                if end > self.buf.len() {
+                    return Err(MsgError::Bencode("string out of bounds".to_string()));
+                }
+                let out = &self.buf[self.pos..end];
+                self.pos = end;
+                return Ok(out);
+            }
+            if !b.is_ascii_digit() {
+                return Err(MsgError::Bencode("invalid string length".to_string()));
+            }
+            self.pos += 1;
+        }
+        Err(MsgError::Bencode("unterminated string length".to_string()))
+    }
+
+    fn read_string(&mut self) -> DhtResult<String> {
+        let bytes = self.read_bytes()?;
+        String::from_utf8(bytes.to_vec()).map_err(|e| MsgError::UnexpectedType(e.to_string()))
+    }
+
+    fn read_id(&mut self) -> DhtResult<Id> {
+        let bytes = self.read_bytes()?;
+        Id::from_byte_slice(bytes).map_err(|e| MsgError::InvalidId(e.to_string()))
+    }
+
+    fn read_fixed<const N: usize>(&mut self, name: &str) -> DhtResult<[u8; N]> {
+        let bytes = self.read_bytes()?;
+        bytes
+            .try_into()
+            .map_err(|_| MsgError::InvalidLength(format!("{name} must be {N} bytes")))
+    }
+
+    fn skip_value(&mut self, depth: usize) -> DhtResult<()> {
+        if depth > 64 {
+            return Err(MsgError::Bencode("nesting too deep".to_string()));
+        }
+        match self.peek() {
+            Some(b'i') => {
+                self.read_i64()?;
+                Ok(())
+            }
+            Some(b'l') => {
+                self.pos += 1;
+                while self.peek() != Some(b'e') {
+                    if self.peek().is_none() {
+                        return Err(MsgError::Bencode("unterminated list".to_string()));
+                    }
+                    self.skip_value(depth + 1)?;
+                }
+                self.pos += 1;
+                Ok(())
+            }
+            Some(b'd') => {
+                self.pos += 1;
+                while self.peek() != Some(b'e') {
+                    if self.peek().is_none() {
+                        return Err(MsgError::Bencode("unterminated dict".to_string()));
+                    }
+                    self.read_bytes()?;
+                    self.skip_value(depth + 1)?;
+                }
+                self.pos += 1;
+                Ok(())
+            }
+            Some(b'0'..=b'9') => {
+                self.read_bytes()?;
+                Ok(())
+            }
+            Some(other) => Err(MsgError::Bencode(format!(
+                "invalid bencode token '{}' at offset {}",
+                other as char, self.pos
+            ))),
+            None => Err(MsgError::Bencode("unexpected end".to_string())),
+        }
+    }
+
+    fn parse_bencode_value(&mut self, depth: usize) -> DhtResult<BencodeValue> {
+        if depth > 64 {
+            return Err(MsgError::Bencode("nesting too deep".to_string()));
+        }
+        match self.peek() {
+            Some(b'i') => Ok(BencodeValue::Integer(self.read_i64()?)),
+            Some(b'l') => {
+                self.pos += 1;
+                let mut list = Vec::new();
+                while self.peek() != Some(b'e') {
+                    if self.peek().is_none() {
+                        return Err(MsgError::Bencode("unterminated list".to_string()));
+                    }
+                    list.push(self.parse_bencode_value(depth + 1)?);
+                }
+                self.pos += 1;
+                Ok(BencodeValue::List(list))
+            }
+            Some(b'd') => {
+                self.pos += 1;
+                let mut map = BTreeMap::new();
+                while self.peek() != Some(b'e') {
+                    if self.peek().is_none() {
+                        return Err(MsgError::Bencode("unterminated dict".to_string()));
+                    }
+                    let key = self.read_bytes()?.to_vec();
+                    let value = self.parse_bencode_value(depth + 1)?;
+                    map.insert(key, value);
+                }
+                self.pos += 1;
+                Ok(BencodeValue::Dict(map))
+            }
+            Some(b'0'..=b'9') => Ok(BencodeValue::Bytes(self.read_bytes()?.to_vec())),
+            Some(other) => Err(MsgError::Bencode(format!(
+                "invalid bencode token '{}' at offset {}",
+                other as char, self.pos
+            ))),
+            None => Err(MsgError::Bencode("unexpected end".to_string())),
+        }
+    }
+
+    fn parse_args(&mut self) -> DhtResult<MsgArgs> {
+        self.expect(b'd')?;
+        let mut args = MsgArgs::default();
+        while self.peek() != Some(b'e') {
+            let key = self.read_bytes()?;
+            match key {
+                b"id" => args.id = self.read_id()?,
+                b"info_hash" => args.info_hash = Some(self.read_id()?),
+                b"target" => args.target = Some(self.read_id()?),
+                b"token" => args.token = self.read_bytes()?.to_vec(),
+                b"port" => args.port = Some(self.read_i64()?),
+                b"implied_port" => args.implied_port = self.read_i64()? != 0,
+                b"want" => {
+                    self.expect(b'l')?;
+                    let mut want = Vec::new();
+                    while self.peek() != Some(b'e') {
+                        want.push(self.read_string()?);
+                    }
+                    self.pos += 1;
+                    args.want = want;
+                }
+                b"noseed" => args.noseed = self.read_i64()?,
+                b"scrape" => args.scrape = self.read_i64()?,
+                b"v" => args.v = Some(self.parse_bencode_value(1)?),
+                b"seq" => args.seq = Some(self.read_i64()?),
+                b"cas" => args.cas = Some(self.read_i64()?),
+                b"k" => args.k = Some(self.read_fixed::<32>("k")?),
+                b"salt" => args.salt = Some(self.read_bytes()?.to_vec()),
+                b"sig" => args.sig = Some(self.read_fixed::<64>("sig")?),
+                _ => {
+                    self.skip_value(1)?;
+                }
             }
         }
-        if let Some(v) = dict_val(dict, "target") {
-            if !matches!(v, Value::Bytes(b) if b.is_empty()) {
-                args.target = Some(value_id(v)?);
-            }
-        }
-        if let Some(v) = dict_val(dict, "token") {
-            args.token = value_bytes(v)?;
-        }
-        if let Some(v) = dict_val(dict, "port") {
-            args.port = Some(value_int(v)?);
-        }
-        if let Some(v) = dict_val(dict, "implied_port") {
-            args.implied_port = value_int(v)? != 0;
-        }
-        if let Some(v) = dict_val(dict, "want") {
-            let mut want = Vec::new();
-            for item in value_list(v)? {
-                want.push(value_string(&item)?);
-            }
-            args.want = want;
-        }
-        if let Some(v) = dict_val(dict, "noseed") {
-            args.noseed = value_int(v)?;
-        }
-        if let Some(v) = dict_val(dict, "scrape") {
-            args.scrape = value_int(v)?;
-        }
-        if let Some(v) = dict_val(dict, "v") {
-            args.v = Some(value_bencode(v));
-        }
-        if let Some(v) = dict_val(dict, "seq") {
-            args.seq = Some(value_int(v)?);
-        }
-        if let Some(v) = dict_val(dict, "cas") {
-            args.cas = Some(value_int(v)?);
-        }
-        if let Some(v) = dict_val(dict, "k") {
-            args.k = Some(value_fixed::<32>(v, "k")?);
-        }
-        if let Some(v) = dict_val(dict, "salt") {
-            args.salt = Some(value_bytes(v)?);
-        }
-        if let Some(v) = dict_val(dict, "sig") {
-            args.sig = Some(value_fixed::<64>(v, "sig")?);
-        }
+        self.pos += 1;
         Ok(args)
     }
-}
 
-impl Return {
-    fn to_value(&self) -> Value<'static> {
-        let mut map: BTreeMap<Cow<'static, [u8]>, Value<'static>> = BTreeMap::new();
-        let mut put = |k: &'static str, v: Value<'static>| {
-            map.insert(Cow::Owned(k.as_bytes().to_vec()), v);
-        };
-        put("id", bytes_value(self.id.0.to_vec()));
-        if !self.nodes.is_empty() {
-            let mut raw = Vec::with_capacity(self.nodes.len() * 26);
-            for n in &self.nodes {
-                let ip4 = match n.addr.ip {
-                    IpAddr::V4(v4) => Some(v4),
-                    IpAddr::V6(v6) => v6.to_ipv4_mapped(),
-                };
-                if let Some(v4) = ip4 {
-                    let fixed = NodeInfo {
-                        id: n.id,
-                        addr: NodeAddr::new(IpAddr::V4(v4), n.addr.port),
-                    };
-                    raw.extend_from_slice(&fixed.encode_binary());
-                }
-            }
-            put("nodes", bytes_value(raw));
-        }
-        if !self.nodes6.is_empty() {
-            let mut raw = Vec::with_capacity(self.nodes6.len() * 38);
-            for n in &self.nodes6 {
-                if let IpAddr::V6(_) = n.addr.ip {
-                    raw.extend_from_slice(&n.encode_binary());
-                }
-            }
-            put("nodes6", bytes_value(raw));
-        }
-        if let Some(token) = &self.token {
-            put("token", bytes_value(token.clone()));
-        }
-        if !self.values.is_empty() {
-            put(
-                "values",
-                Value::List(
-                    self.values
-                        .iter()
-                        .map(|v| bytes_value(v.encode_binary()))
-                        .collect(),
-                ),
-            );
-        }
-        if let Some(bf) = &self.bfsd {
-            put("BFsd", bytes_value(bf.0.to_vec()));
-        }
-        if let Some(bf) = &self.bfpe {
-            put("BFpe", bytes_value(bf.0.to_vec()));
-        }
-        if let Some(interval) = self.interval {
-            put("interval", Value::Integer(interval));
-        }
-        if let Some(num) = self.num {
-            put("num", Value::Integer(num));
-        }
-        if let Some(samples) = &self.samples {
-            let mut raw = Vec::with_capacity(samples.len() * 20);
-            for s in samples {
-                raw.extend_from_slice(&s.0);
-            }
-            put("samples", bytes_value(raw));
-        }
-        if let Some(v) = &self.v {
-            put("v", v.to_bendy());
-        }
-        if let Some(k) = self.k {
-            put("k", bytes_value(k.to_vec()));
-        }
-        if let Some(sig) = self.sig {
-            put("sig", bytes_value(sig.to_vec()));
-        }
-        if let Some(seq) = self.seq {
-            put("seq", Value::Integer(seq));
-        }
-        Value::Dict(map)
-    }
-
-    fn from_dict(dict: &BTreeMap<Vec<u8>, Value<'static>>) -> Result<Self, MsgError> {
+    fn parse_return(&mut self) -> DhtResult<Return> {
+        self.expect(b'd')?;
         let mut ret = Return::default();
-        if let Some(v) = dict_val(dict, "id") {
-            ret.id = value_id(v)?;
-        }
-        if let Some(v) = dict_val(dict, "nodes") {
-            let raw = value_bytes(v)?;
-            ret.nodes = decode_node_slice(&raw, 26)?;
-        }
-        if let Some(v) = dict_val(dict, "nodes6") {
-            let raw = value_bytes(v)?;
-            ret.nodes6 = decode_node_slice(&raw, 38)?;
-        }
-        if let Some(v) = dict_val(dict, "token") {
-            ret.token = Some(value_bytes(v)?);
-        }
-        if let Some(v) = dict_val(dict, "values") {
-            let mut values = Vec::new();
-            for item in value_list(v)? {
-                values.push(NodeAddr::decode_binary(&value_bytes(&item)?)?);
+        while self.peek() != Some(b'e') {
+            let key = self.read_bytes()?;
+            match key {
+                b"id" => ret.id = self.read_id()?,
+                b"nodes" => {
+                    let raw = self.read_bytes()?;
+                    ret.nodes = decode_node_slice(raw, 26)?;
+                }
+                b"nodes6" => {
+                    let raw = self.read_bytes()?;
+                    ret.nodes6 = decode_node_slice(raw, 38)?;
+                }
+                b"token" => ret.token = Some(self.read_bytes()?.to_vec()),
+                b"values" => {
+                    self.expect(b'l')?;
+                    let mut values = Vec::new();
+                    while self.peek() != Some(b'e') {
+                        let raw = self.read_bytes()?;
+                        values.push(NodeAddr::decode_binary(raw)?);
+                    }
+                    self.pos += 1;
+                    ret.values = values;
+                }
+                b"BFsd" => {
+                    ret.bfsd = Some(ScrapeBloomFilter::from_bytes(
+                        self.read_fixed::<256>("BFsd")?,
+                    ));
+                }
+                b"BFpe" => {
+                    ret.bfpe = Some(ScrapeBloomFilter::from_bytes(
+                        self.read_fixed::<256>("BFpe")?,
+                    ));
+                }
+                b"interval" => ret.interval = Some(self.read_i64()?),
+                b"num" => ret.num = Some(self.read_i64()?),
+                b"samples" => {
+                    let raw = self.read_bytes()?;
+                    if raw.len() % 20 != 0 {
+                        return Err(MsgError::InvalidLength(format!(
+                            "samples length {} is not a multiple of 20",
+                            raw.len()
+                        )));
+                    }
+                    let mut samples = Vec::with_capacity(raw.len() / 20);
+                    for chunk in raw.chunks_exact(20) {
+                        samples.push(
+                            Id::from_byte_slice(chunk)
+                                .map_err(|e| MsgError::InvalidId(e.to_string()))?,
+                        );
+                    }
+                    ret.samples = Some(samples);
+                }
+                b"v" => ret.v = Some(self.parse_bencode_value(1)?),
+                b"k" => ret.k = Some(self.read_fixed::<32>("k")?),
+                b"sig" => ret.sig = Some(self.read_fixed::<64>("sig")?),
+                b"seq" => ret.seq = Some(self.read_i64()?),
+                _ => self.skip_value(1)?,
             }
-            ret.values = values;
         }
-        if let Some(v) = dict_val(dict, "BFsd") {
-            let raw: [u8; 256] = value_fixed::<256>(v, "BFsd")?;
-            ret.bfsd = Some(ScrapeBloomFilter::from_bytes(raw));
-        }
-        if let Some(v) = dict_val(dict, "BFpe") {
-            let raw: [u8; 256] = value_fixed::<256>(v, "BFpe")?;
-            ret.bfpe = Some(ScrapeBloomFilter::from_bytes(raw));
-        }
-        if let Some(v) = dict_val(dict, "interval") {
-            ret.interval = Some(value_int(v)?);
-        }
-        if let Some(v) = dict_val(dict, "num") {
-            ret.num = Some(value_int(v)?);
-        }
-        if let Some(v) = dict_val(dict, "samples") {
-            let raw = value_bytes(v)?;
-            if raw.len() % 20 != 0 {
-                return Err(MsgError::InvalidLength(format!(
-                    "samples length {} is not a multiple of 20",
-                    raw.len()
-                )));
-            }
-            let mut samples = Vec::with_capacity(raw.len() / 20);
-            for chunk in raw.chunks_exact(20) {
-                samples.push(
-                    Id::from_byte_slice(chunk).map_err(|e| MsgError::InvalidId(e.to_string()))?,
-                );
-            }
-            ret.samples = Some(samples);
-        }
-        if let Some(v) = dict_val(dict, "v") {
-            ret.v = Some(value_bencode(v));
-        }
-        if let Some(v) = dict_val(dict, "k") {
-            ret.k = Some(value_fixed::<32>(v, "k")?);
-        }
-        if let Some(v) = dict_val(dict, "sig") {
-            ret.sig = Some(value_fixed::<64>(v, "sig")?);
-        }
-        if let Some(v) = dict_val(dict, "seq") {
-            ret.seq = Some(value_int(v)?);
-        }
+        self.pos += 1;
         Ok(ret)
     }
+
+    fn parse_error(&mut self) -> DhtResult<KrpcError> {
+        match self.peek() {
+            Some(b'l') => {
+                self.pos += 1;
+                let code = match self.peek() {
+                    Some(b'i') => self.read_i64()?,
+                    _ => {
+                        return Err(MsgError::UnexpectedType(
+                            "error code must be integer".to_string(),
+                        ))
+                    }
+                };
+                let msg = match self.peek() {
+                    Some(b'0'..=b'9') => self.read_string()?,
+                    _ => {
+                        return Err(MsgError::UnexpectedType(
+                            "error message must be string".to_string(),
+                        ))
+                    }
+                };
+                while self.peek() != Some(b'e') {
+                    if self.peek().is_none() {
+                        return Err(MsgError::Bencode("unterminated error list".to_string()));
+                    }
+                    self.skip_value(1)?;
+                }
+                self.pos += 1;
+                Ok(KrpcError::new(code, msg))
+            }
+            Some(b'0'..=b'9') => {
+                let msg = self.read_string()?;
+                Ok(KrpcError::new(0, msg))
+            }
+            _ => Err(MsgError::UnexpectedType(
+                "unexpected error value".to_string(),
+            )),
+        }
+    }
 }
 
-fn decode_node_slice(raw: &[u8], elem_size: usize) -> Result<Vec<NodeInfo>, MsgError> {
+fn decode_node_slice(raw: &[u8], elem_size: usize) -> DhtResult<Vec<NodeInfo>> {
     if raw.len() % elem_size != 0 {
         return Err(MsgError::InvalidLength(format!(
             "compact node length {} is not a multiple of {}",
@@ -644,127 +597,298 @@ fn decode_node_slice(raw: &[u8], elem_size: usize) -> Result<Vec<NodeInfo>, MsgE
 }
 
 impl Msg {
-    pub fn encode(&self) -> Result<Vec<u8>, MsgError> {
-        let mut map: BTreeMap<Cow<'static, [u8]>, Value<'static>> = BTreeMap::new();
-        let mut put = |k: &'static str, v: Value<'static>| {
-            map.insert(Cow::Owned(k.as_bytes().to_vec()), v);
-        };
-        if let Some(q) = &self.q {
-            if !q.is_empty() {
-                put("q", str_value(q));
-            }
-        }
+    pub fn encode(&self) -> DhtResult<Vec<u8>> {
+        let mut out = Vec::with_capacity(128);
+        self.encode_into(&mut out)?;
+        Ok(out)
+    }
+
+    pub fn encode_into(&self, out: &mut Vec<u8>) -> DhtResult<()> {
+        out.clear();
+        let mut w = Writer { out };
+        w.byte(b'd');
         if let Some(a) = &self.a {
-            put("a", a.to_value());
-        }
-        put("t", bytes_value(self.t.clone()));
-        put("y", str_value(&self.y));
-        if let Some(r) = &self.r {
-            put("r", r.to_value());
+            w.key(b"a");
+            encode_args(&mut w, a);
         }
         if let Some(e) = &self.e {
-            put(
-                "e",
-                Value::List(vec![
-                    Value::Integer(e.code),
-                    bytes_value(e.msg.as_bytes().to_vec()),
-                ]),
-            );
+            w.key(b"e");
+            w.byte(b'l');
+            w.int(e.code);
+            w.bytes(e.msg.as_bytes());
+            w.byte(b'e');
         }
         if let Some(ip) = &self.ip {
             if ip.port != 0 || !ip.ip.is_unspecified() {
-                put("ip", bytes_value(ip.encode_binary()));
+                w.key(b"ip");
+                let mut buf = Vec::with_capacity(18);
+                ip.write_binary(&mut buf);
+                w.bytes(&buf);
             }
         }
+        if let Some(q) = &self.q {
+            if !q.is_empty() {
+                w.key(b"q");
+                w.bytes(q.as_bytes());
+            }
+        }
+        if let Some(r) = &self.r {
+            w.key(b"r");
+            encode_return(&mut w, r);
+        }
         if self.ro {
-            put("ro", Value::Integer(1));
+            w.key(b"ro");
+            w.int(1);
         }
-        if let Some(client_id) = &self.v {
-            put("v", bytes_value(client_id.clone()));
+        w.key(b"t");
+        w.bytes(&self.t);
+        if let Some(v) = &self.v {
+            w.key(b"v");
+            w.bytes(v);
         }
-        let value = Value::Dict(map);
-        let mut encoder = Encoder::new();
-        encoder
-            .emit(&value)
-            .map_err(|e| MsgError::Bencode(e.to_string()))?;
-        encoder
-            .get_output()
-            .map_err(|e| MsgError::Bencode(e.to_string()))
+        w.key(b"y");
+        w.bytes(self.y.as_bytes());
+        w.byte(b'e');
+        Ok(())
     }
 
-    pub fn decode(bytes: &[u8]) -> Result<Self, MsgError> {
-        let mut decoder = Decoder::new(bytes).with_max_depth(8);
-        let object = decoder
-            .next_object()
-            .map_err(|e| MsgError::Bencode(e.to_string()))?
-            .ok_or_else(|| MsgError::Bencode("empty bencode input".to_string()))?;
-        let value = <Value<'_> as FromBencode>::decode_bencode_object(object)
-            .map_err(|e| MsgError::Bencode(e.to_string()))?;
-        if decoder
-            .next_object()
-            .map_err(|e| MsgError::Bencode(e.to_string()))?
-            .is_some()
-        {
+    pub fn decode(bytes: &[u8]) -> DhtResult<Self> {
+        let mut p = Parser::new(bytes);
+        p.expect(b'd')?;
+        let mut msg = Msg::default();
+        while p.peek() != Some(b'e') {
+            if p.peek().is_none() {
+                return Err(MsgError::Bencode("unterminated message dict".to_string()));
+            }
+            let key = p.read_bytes()?;
+            match key {
+                b"q" => msg.q = Some(p.read_string()?),
+                b"a" => msg.a = Some(p.parse_args()?),
+                b"t" => msg.t = p.read_bytes()?.to_vec(),
+                b"y" => msg.y = p.read_string()?,
+                b"r" => msg.r = Some(p.parse_return()?),
+                b"e" => msg.e = Some(p.parse_error()?),
+                b"ip" => msg.ip = Some(NodeAddr::decode_binary(p.read_bytes()?)?),
+                b"ro" => msg.ro = p.read_i64()? != 0,
+                b"v" => msg.v = Some(p.read_bytes()?.to_vec()),
+                _ => p.skip_value(1)?,
+            }
+        }
+        p.pos += 1;
+        if p.pos != p.buf.len() {
             return Err(MsgError::Bencode(
                 "trailing bytes after bencode object".to_string(),
             ));
-        }
-        let dict = take_dict(value)?;
-        let mut msg = Msg::default();
-        if let Some(v) = dict_val(&dict, "q") {
-            msg.q = Some(value_string(v)?);
-        }
-        if let Some(v) = dict_val(&dict, "a") {
-            let a_dict = take_dict(v.clone())?;
-            msg.a = Some(MsgArgs::from_dict(&a_dict)?);
-        }
-        if let Some(v) = dict_val(&dict, "t") {
-            msg.t = value_bytes(v)?;
-        }
-        if let Some(v) = dict_val(&dict, "y") {
-            msg.y = value_string(v)?;
-        } else {
-            msg.y = String::new();
-        }
-        if let Some(v) = dict_val(&dict, "r") {
-            let r_dict = take_dict(v.clone())?;
-            msg.r = Some(Return::from_dict(&r_dict)?);
-        }
-        if let Some(v) = dict_val(&dict, "e") {
-            msg.e = Some(decode_error(v)?);
-        }
-        if let Some(v) = dict_val(&dict, "ip") {
-            msg.ip = Some(NodeAddr::decode_binary(&value_bytes(v)?)?);
-        }
-        if let Some(v) = dict_val(&dict, "ro") {
-            msg.ro = value_int(v)? != 0;
-        }
-        if let Some(v) = dict_val(&dict, "v") {
-            msg.v = Some(value_bytes(v)?);
         }
         Ok(msg)
     }
 }
 
-fn decode_error(value: &Value<'_>) -> Result<KrpcError, MsgError> {
-    match value {
-        Value::List(items) => {
-            if items.len() < 2 {
-                return Err(MsgError::UnexpectedType("error list too short".to_string()));
-            }
-            let code = value_int(&items[0])?;
-            let msg = value_string(&items[1])?;
-            Ok(KrpcError::new(code, msg))
-        }
-        Value::Bytes(b) => {
-            let msg = String::from_utf8(b.to_vec())
-                .map_err(|e| MsgError::UnexpectedType(e.to_string()))?;
-            Ok(KrpcError::new(0, msg))
-        }
-        other => Err(MsgError::UnexpectedType(format!(
-            "unexpected error value: {other:?}"
-        ))),
+struct Writer<'a> {
+    out: &'a mut Vec<u8>,
+}
+
+impl<'a> Writer<'a> {
+    fn byte(&mut self, b: u8) {
+        self.out.push(b);
     }
+
+    fn key(&mut self, key: &[u8]) {
+        self.bytes(key);
+    }
+
+    fn int(&mut self, value: i64) {
+        self.out.push(b'i');
+        self.out.extend_from_slice(value.to_string().as_bytes());
+        self.out.push(b'e');
+    }
+
+    fn bytes(&mut self, value: &[u8]) {
+        self.out
+            .extend_from_slice(value.len().to_string().as_bytes());
+        self.out.push(b':');
+        self.out.extend_from_slice(value);
+    }
+
+    fn bencode_value(&mut self, value: &BencodeValue) {
+        match value {
+            BencodeValue::Bytes(bytes) => self.bytes(bytes),
+            BencodeValue::Integer(value) => self.int(*value),
+            BencodeValue::List(items) => {
+                self.byte(b'l');
+                for item in items {
+                    self.bencode_value(item);
+                }
+                self.byte(b'e');
+            }
+            BencodeValue::Dict(map) => {
+                self.byte(b'd');
+                for (key, value) in map {
+                    self.bytes(key);
+                    self.bencode_value(value);
+                }
+                self.byte(b'e');
+            }
+        }
+    }
+}
+
+fn encode_args(w: &mut Writer<'_>, args: &MsgArgs) {
+    w.byte(b'd');
+    if let Some(cas) = args.cas.filter(|v| *v != 0) {
+        w.key(b"cas");
+        w.int(cas);
+    }
+    w.key(b"id");
+    w.bytes(&args.id.0);
+    if args.implied_port {
+        w.key(b"implied_port");
+        w.int(1);
+    }
+    if let Some(ih) = args.info_hash.filter(|v| !v.is_zero()) {
+        w.key(b"info_hash");
+        w.bytes(&ih.0);
+    }
+    if let Some(k) = args.k {
+        w.key(b"k");
+        w.bytes(&k);
+    }
+    if args.noseed != 0 {
+        w.key(b"noseed");
+        w.int(args.noseed);
+    }
+    if let Some(port) = args.port {
+        w.key(b"port");
+        w.int(port);
+    }
+    if let Some(salt) = &args.salt {
+        if !salt.is_empty() {
+            w.key(b"salt");
+            w.bytes(salt);
+        }
+    }
+    if args.scrape != 0 {
+        w.key(b"scrape");
+        w.int(args.scrape);
+    }
+    if let Some(seq) = args.seq {
+        w.key(b"seq");
+        w.int(seq);
+    }
+    if let Some(sig) = args.sig {
+        w.key(b"sig");
+        w.bytes(&sig);
+    }
+    if let Some(target) = args.target.filter(|v| !v.is_zero()) {
+        w.key(b"target");
+        w.bytes(&target.0);
+    }
+    if !args.token.is_empty() {
+        w.key(b"token");
+        w.bytes(&args.token);
+    }
+    if let Some(v) = &args.v {
+        w.key(b"v");
+        w.bencode_value(v);
+    }
+    if !args.want.is_empty() {
+        w.key(b"want");
+        w.byte(b'l');
+        for want in &args.want {
+            w.bytes(want.as_bytes());
+        }
+        w.byte(b'e');
+    }
+    w.byte(b'e');
+}
+
+fn encode_return(w: &mut Writer<'_>, ret: &Return) {
+    w.byte(b'd');
+    if let Some(bf) = &ret.bfpe {
+        w.key(b"BFpe");
+        w.bytes(&bf.0);
+    }
+    if let Some(bf) = &ret.bfsd {
+        w.key(b"BFsd");
+        w.bytes(&bf.0);
+    }
+    w.key(b"id");
+    w.bytes(&ret.id.0);
+    if let Some(interval) = ret.interval {
+        w.key(b"interval");
+        w.int(interval);
+    }
+    if let Some(k) = ret.k {
+        w.key(b"k");
+        w.bytes(&k);
+    }
+    if !ret.nodes.is_empty() {
+        w.key(b"nodes");
+        let mut raw = Vec::with_capacity(ret.nodes.len() * 26);
+        for n in &ret.nodes {
+            let ip4 = match n.addr.ip {
+                IpAddr::V4(v4) => Some(v4),
+                IpAddr::V6(v6) => v6.to_ipv4_mapped(),
+            };
+            if let Some(v4) = ip4 {
+                raw.extend_from_slice(&n.id.0);
+                raw.extend_from_slice(&v4.octets());
+                raw.extend_from_slice(&n.addr.port.to_be_bytes());
+            }
+        }
+        w.bytes(&raw);
+    }
+    if !ret.nodes6.is_empty() {
+        w.key(b"nodes6");
+        let mut raw = Vec::with_capacity(ret.nodes6.len() * 38);
+        for n in &ret.nodes6 {
+            if let IpAddr::V6(_) = n.addr.ip {
+                raw.extend_from_slice(&n.id.0);
+                n.addr.write_binary(&mut raw);
+            }
+        }
+        w.bytes(&raw);
+    }
+    if let Some(num) = ret.num {
+        w.key(b"num");
+        w.int(num);
+    }
+    if let Some(samples) = &ret.samples {
+        w.key(b"samples");
+        let mut raw = Vec::with_capacity(samples.len() * 20);
+        for s in samples {
+            raw.extend_from_slice(&s.0);
+        }
+        w.bytes(&raw);
+    }
+    if let Some(seq) = ret.seq {
+        w.key(b"seq");
+        w.int(seq);
+    }
+    if let Some(sig) = ret.sig {
+        w.key(b"sig");
+        w.bytes(&sig);
+    }
+    if let Some(token) = &ret.token {
+        w.key(b"token");
+        w.bytes(token);
+    }
+    if let Some(v) = &ret.v {
+        w.key(b"v");
+        w.bencode_value(v);
+    }
+    if !ret.values.is_empty() {
+        w.key(b"values");
+        w.byte(b'l');
+        let mut buf = Vec::with_capacity(18);
+        for value in &ret.values {
+            buf.clear();
+            value.write_binary(&mut buf);
+            w.bytes(&buf);
+        }
+        w.byte(b'e');
+    }
+    w.byte(b'e');
 }
 
 #[cfg(test)]
