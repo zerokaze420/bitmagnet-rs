@@ -31,31 +31,24 @@ cargo run --release -- worker run --keys=http_server,dht_crawler \
 
 打开 `http://localhost:3333/webui/`。
 
-## Docker 部署
+## Docker Compose 部署
 
 ```bash
-docker network create bitmagnet
-
-docker run -d --name bitmagnet-db --network bitmagnet --restart unless-stopped \
-  -e POSTGRES_PASSWORD=postgres -e POSTGRES_DB=bitmagnet -e POSTGRES_USER=postgres \
-  -v bitmagnet-pg:/var/lib/postgresql/data postgres:16-alpine
-
-docker run -d --name bitmagnet --network bitmagnet --restart unless-stopped \
-  -p 3333:3333 -p 3334:3334/udp \
-  -e DATABASE_URL="postgres://postgres:postgres@bitmagnet-db:5432/bitmagnet?sslmode=disable" \
-  -e RUST_LOG=info \
-  docker.io/erfu81856/bitmagnet-rs:0.2.7 \
-  worker run --all
+docker compose up -d
 ```
 
-打开 `http://localhost:3333/webui/`。如需使用懒猫 OIDC，可设置：
+默认配置见 [`docker-compose.yml`](./docker-compose.yml)：应用暴露 `3333/tcp` 与 `3334/udp`，PostgreSQL 数据持久化到 `postgres-data` 卷。打开 `http://localhost:3333/webui/`。
 
-```bash
--e OIDC_REDIRECT_PATH=/auth/oidc/callback \
--e OIDC_CLIENT_ID=... -e OIDC_CLIENT_SECRET=... -e OIDC_ISSUER_URI=...
+如需懒猫 OIDC，在 `docker-compose.yml` 的 `bitmagnet.environment` 中取消注释并填写：
+
+```yaml
+OIDC_REDIRECT_PATH: /auth/oidc/callback
+OIDC_CLIENT_ID: your-client-id
+OIDC_CLIENT_SECRET: your-client-secret
+OIDC_ISSUER_URI: https://your-box.heiyu.space/sys/oauth
 ```
 
-也可以使用 `ghcr.io/zerokaze420/bitmagnet-rs:latest`（由 GitHub Actions 自动构建）。
+镜像可选 `ghcr.io/zerokaze420/bitmagnet-rs:latest` 或 `docker.io/erfu81856/bitmagnet-rs:0.2.7`。
 
 ## 懒猫微服 LPK
 

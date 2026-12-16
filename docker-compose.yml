@@ -1,0 +1,46 @@
+services:
+  bitmagnet:
+    image: ghcr.io/zerokaze420/bitmagnet-rs:latest
+    container_name: bitmagnet
+    restart: unless-stopped
+    ports:
+      - "3333:3333"
+      - "3334:3334/udp"
+    environment:
+      DATABASE_URL: postgres://postgres:postgres@postgres:5432/bitmagnet?sslmode=disable
+      RUST_LOG: info
+      # LazyCat OIDC (optional)
+      # OIDC_REDIRECT_PATH: /auth/oidc/callback
+      # OIDC_CLIENT_ID: your-client-id
+      # OIDC_CLIENT_SECRET: your-client-secret
+      # OIDC_ISSUER_URI: https://your-box.heiyu.space/sys/oauth
+    depends_on:
+      postgres:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "/usr/bin/bitmagnet", "healthcheck"]
+      interval: 30s
+      timeout: 5s
+      retries: 5
+      start_period: 30s
+
+  postgres:
+    image: postgres:16-alpine
+    container_name: bitmagnet-postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_PASSWORD: postgres
+      POSTGRES_DB: bitmagnet
+      POSTGRES_USER: postgres
+    volumes:
+      - postgres-data:/var/lib/postgresql/data
+    shm_size: 1g
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres -d bitmagnet"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+      start_period: 20s
+
+volumes:
+  postgres-data:
