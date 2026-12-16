@@ -24,6 +24,20 @@
 
 最终 120s 实测关键资源：1 vCPU 上 CPU 约 63%，进程峰值 RSS 约 113 MB，主机网络接收约 2.7 MiB/s；`unique_torrents=3954`，没有重复计数。
 
+## 长跑稳态修复（660s）
+
+完整实例在长跑约 8–10 分钟后出现掉速；用 `bitmagnet-bench crawl --duration-secs 660 --report-interval-secs 60 --json` 在同一台 1C/512M 远端机上复现了该问题。
+
+- **修复前（baseline，660s）**：12,023 torrents，均速 **18.22 条/s（1,093 条/分）**，末段跌至 **7 条/s**；根因是 `sample_hashes_new` 316/s→75/s、`sample_hashes_ignored` 17/s→200–296/s，KTable 节点池 9,344→8,838 且新节点被拒。
+- **修复（commit `0b93702`）**：
+  - 采样节点调度：记录 `last_sampled_at` / `last_new_hash_at` / `no_new_samples`；无新 hash 节点指数退避 300s→6h；遵守节点返回的 interval（60s–6h）；优先最久未采样节点。
+  - KTable `NODES_K` 640→1280，节点池约 9k→约 13.9k。
+  - 发现流程先判断 KTable 可接收再写 seen 缓存。
+  - 采样背压：队列变浅时采样批次 60→10。
+- **修复后（660s）**：18,748 unique torrents，均速 **28.41 条/s（1,704 条/分）**，末段保持 22–28 条/s 平稳；CPU 57.7%，RSS 118 MB，峰值 127.8 MB，无 OOM/panic。
+
+按分钟分桶的完整前后对比以及外部公开数据对比见 [benchmark.md](./benchmark.md#长跑steady-state测试--660-秒)。
+
 ## 无效与回退方向
 
 以下方向在迭代中已被验证收益有限或会引入负收益，不建议回退到这些做法：

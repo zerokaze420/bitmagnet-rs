@@ -24,6 +24,20 @@ Real public-DHT results on the same remote host (`scaling_factor=10`):
 
 Key resources for the final 120s run: about 63% CPU on 1 vCPU, peak process RSS about 113 MB, host network receive about 2.7 MiB/s; `unique_torrents=3954` (no duplicate counting).
 
+## Long-running steady-state fix (660s)
+
+The full application experienced a throughput drop after roughly 8–10 minutes of running; this was reproduced on the same 1C/512M remote host with `bitmagnet-bench crawl --duration-secs 660 --report-interval-secs 60 --json`.
+
+- **Before fix (baseline, 660s)**: 12,023 torrents, average **18.22 torrents/s (1,093 torrents/min)**, falling to **7 torrents/s** in the final buckets. Root cause: `sample_hashes_new` dropped 316/s→75/s, `sample_hashes_ignored` rose 17/s→200–296/s, and the KTable node pool declined 9,344→8,838 with new nodes rejected.
+- **Fix (commit `0b93702`)**:
+  - Sampling node scheduling: track `last_sampled_at` / `last_new_hash_at` / `no_new_samples`; exponentially back off nodes with no new hashes 300s→6h; obey the node-returned interval (60s–6h); prioritize the least-recently sampled nodes.
+  - KTable `NODES_K` 640→1280, growing the node pool from about 9k to about 13.9k.
+  - Discovery flow checks whether KTable can accept a node before writing to the seen cache.
+  - Sampling backpressure: batch drops 60→10 when queues become shallow.
+- **After fix (660s)**: 18,748 unique torrents, average **28.41 torrents/s (1,704 torrents/min)**, sustaining 22–28 torrents/s in the final buckets; CPU 57.7%, RSS 118 MB, peak 127.8 MB, no OOM/panic.
+
+See [benchmark.en.md](./benchmark.en.md#long-running-steady-state-test--660-seconds) for the full before/after per-minute buckets and comparison with public data.
+
 ## Ineffective and rollback directions
 
 The following directions were verified during iteration to have limited benefit or negative returns; avoid reverting to them:

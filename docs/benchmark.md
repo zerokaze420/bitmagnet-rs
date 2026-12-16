@@ -66,13 +66,66 @@
 
 详细优化说明与无效/回退方向见 [optimization-history.md](./optimization-history.md)。
 
-## 与官方/社区数据对照
+## 长跑（steady state）测试 —— 660 秒
 
-- bitmagnet 官方 FAQ：典型场景约 **100–1,000 条/分**（约 1.7–16.7 条/s）
-- bitmagnet 作者自述：约 **5k torrents/hour ≈ 1.4 条/s**
-- Hacker News 社区实测：约 **1–2 条/s**
+测试条件：`<bench-host>`（1 vCPU / 512 MiB / Debian 12），无数据库、无 HTTP/WebUI，真实 DHT，`scaling_factor=10`。
 
-本项目在 1C/512M 远端机上，纯 crawl（无数据库/HTTP/WebUI）的单次 120s 实测为 **32.95 条/s ≈ 1,977 条/分**。需要注意硬件、网络出口、peer 可达性和测试口径不同，这些数据只能作为量级参考，不是严格基准复现。
+标准命令：
+
+```bash
+./dist/bitmagnet-bench-linux-amd64 crawl \
+  --duration-secs 660 \
+  --scaling-factor 10 \
+  --report-interval-secs 60 \
+  --json
+```
+
+### 修复前（baseline，660s）
+
+- 总量：**12,023 torrents**
+- 均速：**18.22 条/s（1,093 条/分）**
+- 末段跌到 **7 条/s**
+
+| 时间桶 | 60s | 120s | 180s | 240s | 300s | 360s | 420s | 480s | 540s | 600s |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| 速率（条/s） | 31.5 | 33.1 | 32.0 | 22.1 | 19.9 | 13.2 | 11.9 | 11.0 | 10.0 | 7.4 |
+
+根因：`sample_hashes_new` 从 **316/s → 75/s**，`sample_hashes_ignored` 从 **17/s → 200–296/s**；KTable 节点池在 **9,344 → 8,838** 之间回落，且新节点被拒（`k_rej` 600+/s）。重复采样旧节点和节点池枯竭导致新 hash 供给衰减。
+
+### 修复后（commit `0b93702`）
+
+- 总量：**18,748 unique torrents**
+- 均速：**28.41 条/s（1,704 条/分）**
+- 末段保持 **22–28 条/s** 平稳，不再掉到低产稳态
+- 资源：CPU **57.7%**，RSS **118 MB**，峰值 **127.8 MB**，无 OOM、无 panic
+
+| 时间桶 | 60s | 120s | 180s | 240s | 300s | 360s | 420s | 480s | 540s | 600s |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| 修复前速率（条/s） | 31.5 | 33.1 | 32.0 | 22.1 | 19.9 | 13.2 | 11.9 | 11.0 | 10.0 | 7.4 |
+| 修复后速率（条/s） | 29.8 | 31.7 | 38.7 | 30.6 | 29.4 | 27.4 | 27.3 | 22.7 | 23.2 | 27.7 |
+| 修复后 new/s | 289 | 294 | 309 | 272 | 244 | 254 | 242 | 194 | 219 | 241 |
+| 修复后 ignored/s | 20 | 37 | 66 | 58 | 67 | 71 | 67 | 87 | 82 | 90 |
+| 修复后 KTable 节点 | 8,083 | 11,511 | 12,868 | 13,310 | 13,507 | 13,628 | 13,688 | 13,760 | 13,836 | 13,891 |
+
+修复内容要点：
+
+- 采样节点调度：记录 `last_sampled_at` / `last_new_hash_at` / `no_new_samples`；无新 hash 节点指数退避 **300s → 6h**；遵守节点返回的 `interval`（**60s–6h**）；优先最久未采样节点。
+- KTable：`NODES_K` 从 **640 → 1280**，节点池从约 **9k → 约 13.9k**。
+- 发现流程：先判断 KTable 是否可接收，再写入 seen 缓存，避免被拒绝节点污染去重集合。
+- 采样背压：队列变浅时采样批次从 **60 → 10**。
+
+## 与公开数据对比（含口径差异）
+
+| 来源 / 方案 | 公开数据 | 换算速率 | 口径与说明 | 链接 |
+|---|---|---:|---|---|
+| bitmagnet 官方 FAQ | 典型 **100–1,000 条/分** | 1.7–16.7 条/s | 官方说明索引越大越慢；不同部署差异大 | https://bitmagnet.io/faq.html |
+| bitmagnet 作者 | **5k torrents/hour**，M2 Mac Mini 2–10% CPU | ≈1.4 条/s | 作者自述数据 | — |
+| Hacker News 用户 | **30–60 分钟 4,000 条**，<100 KB/s，6% CPU | ≈1–2 条/s | 社区单机实测 | https://news.ycombinator.com/item?id=37777347 |
+| Reddit r/homelab | 一周约 **200 万条** | ≈3.3 条/s | 社区长期运行数据 | — |
+| MagnetDB（arXiv 2501.09275） | magnetico **5.75 年 28,606,694 条** | ≈0.16 条/s（约 1.36 万条/天） | 长期平均，包含索引增长和运行波动 | https://arxiv.org/abs/2501.09275 |
+| IEEE DSC 2016《A Measurement Study on Mainline DHT and Magnet Link》 | **10 天 10,149,649 magnet link** | ≈13.5 条/s | 使用 **32,768 个 Sybil 节点被动接收 get_peers**（Sybil attack，非采样 crawler） | https://ieeexplore.ieee.org/document/7866102 |
+
+结论：本项目的 **28.41 条/s（1,704 条/分）** 在 1 vCPU / 512 MiB 单机、采样式 crawler 下，高于 bitmagnet FAQ 的 1,000 条/分上限；但这是 **11 分钟**短长跑，仍未到 MagnetDB 那种 5 年长期平均（~0.16/s）的稳态量级，需要更长时间观察。不同来源的硬件、网络、是否包含数据库/HTTP、节点策略和统计口径不同，不能直接当作严格基准复现。
 
 ## 注意事项
 
@@ -97,6 +150,11 @@
 - 1 vCPU 基本跑满，包含 PostgreSQL/autovacuum 后 CPU 饱和
 - 应用 RSS 约 **74 MB → 196 MB**，主机可用内存最低约 190–230 MB，未发生 OOM
 - 出现 PostgreSQL 慢语句告警（1–2.7s），端到端吞吐明显低于纯 crawl 基准
+
+### 完整实例长跑稳定性观察
+
+- **2026-12-16 21:57 重启（修复前版本）**：前 7 分钟 **500–1,470 条/分**；14:05 UTC 后掉到 **50–134 条/分**（均值约 **75 条/分**）——与长跑掉速同因。
+- **修复后（commit `0b93702`，23:10 重启）**：重启后前 5 分钟从 **17,138 → 23,173 条**（约 **1,150 条/分**）。
 
 ## 性能测试脚本
 
@@ -187,3 +245,5 @@ cp target/release/bitmagnet-bench dist/bitmagnet-bench-linux-amd64
 - [upstream bitmagnet repository](https://github.com/bitmagnet-io/bitmagnet)
 - [GitHub issue #433: node deduplication (+80%)](https://github.com/bitmagnet-io/bitmagnet/issues/433)
 - [Hacker News discussion](https://news.ycombinator.com/item?id=37777347)
+- [MagnetDB: arXiv 2501.09275](https://arxiv.org/abs/2501.09275)
+- [IEEE DSC 2016: A Measurement Study on Mainline DHT and Magnet Link](https://ieeexplore.ieee.org/document/7866102)

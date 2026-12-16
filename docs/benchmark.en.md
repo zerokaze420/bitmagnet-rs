@@ -66,13 +66,66 @@ Key resources for the final 120s run: about 63% CPU on 1 vCPU, peak process RSS 
 
 See [optimization-history.en.md](./optimization-history.en.md) for detailed notes and ineffective/rollback directions.
 
-## Comparison with official/community numbers
+## Long-running (steady state) test — 660 seconds
 
-- bitmagnet official FAQ: typically **100–1,000 torrents/min** (about 1.7–16.7 torrents/s)
-- bitmagnet author's report: about **5k torrents/hour ≈ 1.4 torrents/s**
-- Hacker News community measurements: about **1–2 torrents/s**
+Test conditions: `<bench-host>` (1 vCPU / 512 MiB / Debian 12), no database, no HTTP/WebUI, real DHT, `scaling_factor=10`.
 
-On the 1C/512M remote host, this project's pure-crawl 120s run reached **32.95 torrents/s ≈ 1,977 torrents/min**. Hardware, network egress, peer reachability, and methodology differ, so treat these numbers as rough order-of-magnitude references rather than strict reproductions.
+Standard command:
+
+```bash
+./dist/bitmagnet-bench-linux-amd64 crawl \
+  --duration-secs 660 \
+  --scaling-factor 10 \
+  --report-interval-secs 60 \
+  --json
+```
+
+### Before fix (baseline, 660s)
+
+- Total: **12,023 torrents**
+- Average: **18.22 torrents/s (1,093 torrents/min)**
+- Final buckets fell to **7 torrents/s**
+
+| Bucket | 60s | 120s | 180s | 240s | 300s | 360s | 420s | 480s | 540s | 600s |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| Rate (torrents/s) | 31.5 | 33.1 | 32.0 | 22.1 | 19.9 | 13.2 | 11.9 | 11.0 | 10.0 | 7.4 |
+
+Root cause: `sample_hashes_new` dropped from **316/s → 75/s**, while `sample_hashes_ignored` rose from **17/s → 200–296/s**; the KTable node pool declined from **9,344 → 8,838** and new nodes were rejected (`k_rej` 600+/s). Re-sampling the same old nodes and exhausting the node pool caused new-hash supply to decay.
+
+### After fix (commit `0b93702`)
+
+- Total: **18,748 unique torrents**
+- Average: **28.41 torrents/s (1,704 torrents/min)**
+- Final buckets stayed at **22–28 torrents/s**, with no collapse to a low-yield steady state
+- Resources: CPU **57.7%**, RSS **118 MB**, peak **127.8 MB**, no OOM, no panic
+
+| Bucket | 60s | 120s | 180s | 240s | 300s | 360s | 420s | 480s | 540s | 600s |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| Before rate (torrents/s) | 31.5 | 33.1 | 32.0 | 22.1 | 19.9 | 13.2 | 11.9 | 11.0 | 10.0 | 7.4 |
+| After rate (torrents/s) | 29.8 | 31.7 | 38.7 | 30.6 | 29.4 | 27.4 | 27.3 | 22.7 | 23.2 | 27.7 |
+| After new/s | 289 | 294 | 309 | 272 | 244 | 254 | 242 | 194 | 219 | 241 |
+| After ignored/s | 20 | 37 | 66 | 58 | 67 | 71 | 67 | 87 | 82 | 90 |
+| After KTable nodes | 8,083 | 11,511 | 12,868 | 13,310 | 13,507 | 13,628 | 13,688 | 13,760 | 13,836 | 13,891 |
+
+Key fixes:
+
+- Sampling node scheduling: track `last_sampled_at` / `last_new_hash_at` / `no_new_samples`; exponentially back off nodes that return no new hashes **300s → 6h**; obey the node's returned `interval` (**60s–6h**); prioritize the least-recently sampled nodes.
+- KTable: `NODES_K` increased **640 → 1280**, growing the node pool from about **9k → about 13.9k**.
+- Discovery flow: check whether KTable can accept a node before writing to the seen cache, so rejected nodes do not poison deduplication.
+- Sampling backpressure: reduce the sample batch from **60 → 10** when queues become shallow.
+
+## Comparison with public data (including methodology differences)
+
+| Source / approach | Reported data | Rate | Methodology / notes | Link |
+|---|---|---:|---|---|
+| bitmagnet official FAQ | Typical **100–1,000 torrents/min** | 1.7–16.7 torrents/s | Official notes that performance slows as the index grows; varies by deployment | https://bitmagnet.io/faq.html |
+| bitmagnet author | **5k torrents/hour**, M2 Mac Mini at 2–10% CPU | ≈1.4 torrents/s | Author-reported figure | — |
+| Hacker News user | **4,000 torrents in 30–60 minutes**, <100 KB/s, 6% CPU | ≈1–2 torrents/s | Community single-host measurement | https://news.ycombinator.com/item?id=37777347 |
+| Reddit r/homelab | About **2 million torrents/week** | ≈3.3 torrents/s | Community long-running report | — |
+| MagnetDB (arXiv 2501.09275) | magnetico **28,606,694 torrents over 5.75 years** | ≈0.16 torrents/s (about 13.6k/day) | Long-term average including index growth and operational variance | https://arxiv.org/abs/2501.09275 |
+| IEEE DSC 2016, *A Measurement Study on Mainline DHT and Magnet Link* | **10,149,649 magnet links over 10 days** | ≈13.5 torrents/s | Used **32,768 Sybil nodes** passively receiving `get_peers` (Sybil attack, not a sampling crawler) | https://ieeexplore.ieee.org/document/7866102 |
+
+Conclusion: at **28.41 torrents/s (1,704 torrents/min)** on a single 1 vCPU / 512 MiB host with a sampling crawler, this project exceeds the bitmagnet FAQ's 1,000 torrents/min upper bound. However, this is an **11-minute** short long-run and still far from the steady-state magnitude of MagnetDB's 5-year average (~0.16/s); a longer observation is required. Sources differ in hardware, network, whether database/HTTP is included, node strategy, and counting methodology, so they are not strict benchmark reproductions.
 
 ## Caveats
 
@@ -97,6 +150,11 @@ Results:
 - The single vCPU was effectively saturated once PostgreSQL/autovacuum were included
 - Application RSS went from about **74 MB to 196 MB**; minimum host available memory was about 190–230 MB; no OOM occurred
 - PostgreSQL slow-statement warnings appeared (1–2.7s); end-to-end throughput is clearly lower than the pure-crawl benchmark
+
+### Full-application long-run stability observations
+
+- **2026-12-16 21:57 restart (pre-fix build)**: first 7 minutes reached **500–1,470 torrents/min**; after 14:05 UTC it dropped to **50–134 torrents/min** (average about **75 torrents/min**) — the same root cause as the long-running benchmark drop.
+- **After fix (commit `0b93702`, 23:10 restart)**: during the first 5 minutes after restart, torrents grew from **17,138 → 23,173** (about **1,150 torrents/min**).
 
 ## Benchmark scripts
 
@@ -187,3 +245,5 @@ cp target/release/bitmagnet-bench dist/bitmagnet-bench-linux-amd64
 - [upstream bitmagnet repository](https://github.com/bitmagnet-io/bitmagnet)
 - [GitHub issue #433: node deduplication (+80%)](https://github.com/bitmagnet-io/bitmagnet/issues/433)
 - [Hacker News discussion](https://news.ycombinator.com/item?id=37777347)
+- [MagnetDB: arXiv 2501.09275](https://arxiv.org/abs/2501.09275)
+- [IEEE DSC 2016: A Measurement Study on Mainline DHT and Magnet Link](https://ieeexplore.ieee.org/document/7866102)
