@@ -3,6 +3,8 @@ RUN mkdir -p /home/bitmagnet/.config/bitmagnet /home/bitmagnet/.local/share/bitm
 COPY dist/bitmagnet-linux-amd64 /usr/bin/bitmagnet
 RUN chmod +x /usr/bin/bitmagnet
 ENV HOME=/home/bitmagnet
+ENV MALLOC_ARENA_MAX=2
+ENV MALLOC_TRIM_THRESHOLD_=131072
 ENV RUST_LOG=info
 EXPOSE 3333
 HEALTHCHECK --interval=30s --timeout=5s --start-period=20s --retries=3 \

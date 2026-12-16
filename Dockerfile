@@ -28,6 +28,8 @@ RUN apk add --no-cache ca-certificates curl tzdata \
     && adduser -u 1000 -S -G bitmagnet -h /home/bitmagnet bitmagnet \
     && mkdir -p /home/bitmagnet/.config/bitmagnet /home/bitmagnet/.local/share/bitmagnet \
     && chown -R bitmagnet:bitmagnet /home/bitmagnet
+ENV MALLOC_ARENA_MAX=2 \
+    MALLOC_TRIM_THRESHOLD_=131072
 COPY --from=build /src/target/release/bitmagnet /usr/bin/bitmagnet
 EXPOSE 3333 3334/tcp 3334/udp
 HEALTHCHECK --interval=30s --timeout=5s --start-period=15s --retries=3 \

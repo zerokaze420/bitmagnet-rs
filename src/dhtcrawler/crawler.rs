@@ -91,7 +91,7 @@ impl Crawler {
         let scaling = config.scaling_factor.max(1);
         let requester = MetadataRequester::new(RequesterConfig {
             request_timeout: config.metadata_requester_timeout,
-            max_concurrent_requests: 25 * scaling,
+            max_concurrent_requests: (8 * scaling).clamp(16, 96),
         });
 
         let (output_tx, output_rx) = mpsc::channel(1000);
@@ -314,10 +314,12 @@ async fn bootstrap_loop(inner: Arc<Inner>, shutdown: CancellationToken) {
                 }
             };
             for addr in addrs {
+                let Ok(permit) = inner.node_sem.clone().try_acquire_owned() else {
+                    break;
+                };
                 let inner_clone = Arc::clone(&inner);
                 tokio::spawn(async move {
-                    let sem = Arc::clone(&inner_clone.node_sem);
-                    let _permit = sem.acquire().await;
+                    let _permit = permit;
                     ping_node(inner_clone, Id::ZERO, addr).await;
                 });
             }
@@ -385,10 +387,12 @@ async fn find_node_loop(inner: Arc<Inner>, shutdown: CancellationToken) {
             .unwrap_or(SystemTime::UNIX_EPOCH);
         let nodes = inner.ktable.get_oldest_nodes(cutoff, 10);
         for node in nodes {
+            let Ok(permit) = inner.node_sem.clone().try_acquire_owned() else {
+                break;
+            };
             let inner = Arc::clone(&inner);
             tokio::spawn(async move {
-                let sem = Arc::clone(&inner.node_sem);
-                let _permit = sem.acquire().await;
+                let _permit = permit;
                 find_node(inner, node).await;
             });
         }
@@ -459,10 +463,12 @@ async fn sample_infohashes_loop(inner: Arc<Inner>, shutdown: CancellationToken) 
         }
         let nodes = inner.ktable.get_nodes_for_sample_info_hashes(60);
         for node in nodes {
+            let Ok(permit) = inner.node_sem.clone().try_acquire_owned() else {
+                break;
+            };
             let inner = Arc::clone(&inner);
             tokio::spawn(async move {
-                let sem = Arc::clone(&inner.node_sem);
-                let _permit = sem.acquire().await;
+                let _permit = permit;
                 sample_infohashes(inner, node).await;
             });
         }
@@ -479,10 +485,12 @@ async fn old_nodes_ping_loop(inner: Arc<Inner>, shutdown: CancellationToken) {
             .unwrap_or(SystemTime::UNIX_EPOCH);
         let nodes = inner.ktable.get_oldest_nodes(cutoff, 0);
         for node in nodes {
+            let Ok(permit) = inner.node_sem.clone().try_acquire_owned() else {
+                break;
+            };
             let inner = Arc::clone(&inner);
             tokio::spawn(async move {
-                let sem = Arc::clone(&inner.node_sem);
-                let _permit = sem.acquire().await;
+                let _permit = permit;
                 ping_node(inner, node.id, node.addr).await;
             });
         }
@@ -536,10 +544,12 @@ fn spawn_discovered_nodes_loop(
                 recv = rx.recv() => {
                     let Some(node) = recv else { return };
                     for node in filter_discovered_nodes(inner.as_ref(), &[node]) {
+                        let Ok(permit) = inner.node_sem.clone().try_acquire_owned() else {
+                            break;
+                        };
                         let inner = Arc::clone(&inner);
                         tokio::spawn(async move {
-                            let sem = Arc::clone(&inner.node_sem);
-                            let _permit = sem.acquire().await;
+                            let _permit = permit;
                             ping_node(inner, node.id, node.addr).await;
                         });
                     }
@@ -595,7 +605,7 @@ fn spawn_get_peers_workers(
     rx: mpsc::Receiver<HashRequest>,
     shutdown: CancellationToken,
 ) -> Vec<JoinHandle<()>> {
-    let workers = 20 * inner.config.scaling_factor.max(1);
+    let workers = (10 * inner.config.scaling_factor.max(1)).clamp(8, 100);
     let rx = Arc::new(tokio::sync::Mutex::new(rx));
     let mut handles = Vec::with_capacity(workers);
     for _ in 0..workers {
@@ -727,7 +737,7 @@ fn spawn_metadata_workers(
     rx: mpsc::Receiver<MetadataRequest>,
     shutdown: CancellationToken,
 ) -> Vec<JoinHandle<()>> {
-    let workers = 40 * inner.config.scaling_factor.max(1);
+    let workers = (10 * inner.config.scaling_factor.max(1)).clamp(16, 100);
     let rx = Arc::new(tokio::sync::Mutex::new(rx));
     let mut handles = Vec::with_capacity(workers);
     for _ in 0..workers {

@@ -48,7 +48,7 @@ OIDC_CLIENT_SECRET: your-client-secret
 OIDC_ISSUER_URI: https://your-box.heiyu.space/sys/oauth
 ```
 
-镜像可选 `ghcr.io/zerokaze420/bitmagnet-rs:latest` 或 `docker.io/erfu81856/bitmagnet-rs:0.2.7`。
+镜像可选 `ghcr.io/zerokaze420/bitmagnet-rs:latest` 或 `docker.io/erfu81856/bitmagnet-rs:0.2.9`。
 
 ## 懒猫微服 LPK
 
@@ -57,7 +57,7 @@ lzc-cli project release -f lzc-build.yml -o dist-lpk/application.lpk
 lzc-cli lpk install dist-lpk/application.lpk --apk n
 ```
 
-已发布镜像：`docker.io/erfu81856/bitmagnet-rs:0.2.7`，数据库使用官方镜像 `postgres:16-alpine`。已配置懒猫微服 OIDC 回调 `/auth/oidc/callback`，安装后访问 `https://bitmagnet-rs.<微服域名>` 自动走统一登录。
+已发布镜像：`docker.io/erfu81856/bitmagnet-rs:0.2.9`，数据库使用官方镜像 `postgres:16-alpine`。已配置懒猫微服 OIDC 回调 `/auth/oidc/callback`，安装后访问 `https://bitmagnet-rs.<微服域名>` 自动走统一登录。
 
 ## 自动发布镜像
 

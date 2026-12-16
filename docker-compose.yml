@@ -10,6 +10,8 @@ services:
     environment:
       DATABASE_URL: postgres://postgres:postgres@postgres:5432/bitmagnet?sslmode=disable
       RUST_LOG: info
+      MALLOC_ARENA_MAX: "2"
+      MALLOC_TRIM_THRESHOLD_: "131072"
       # LazyCat OIDC (optional)
       # OIDC_REDIRECT_PATH: /auth/oidc/callback
       # OIDC_CLIENT_ID: your-client-id
