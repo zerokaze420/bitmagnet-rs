@@ -1,5 +1,5 @@
 use bitmagnet_rs::blocking::BlockingManager;
-use bitmagnet_rs::database::persist::persist_discovered_torrents;
+use bitmagnet_rs::database::persist::{persist_discovered_torrents, seed_queue_history};
 use bitmagnet_rs::database::{Database, DatabaseConfig};
 use bitmagnet_rs::dhtcrawler::{Crawler, CrawlerConfig, DiscoveredTorrent};
 use bitmagnet_rs::httpserver::{serve as serve_http, HttpConfig};
@@ -213,6 +213,11 @@ async fn run_crawl(args: CrawlArgs) -> Result<(), Box<dyn std::error::Error + Se
     .await?;
     let applied = db.migrate().await?;
     tracing::info!(applied, "database migrations complete");
+    if let Ok(seeded) = seed_queue_history(db.pool()).await {
+        if seeded > 0 {
+            tracing::info!(seeded, "seeded queue history");
+        }
+    }
     let blocking = BlockingManager::new(db.pool().clone());
     let config = crawler_config(
         args.listen,
@@ -251,6 +256,11 @@ async fn run_worker(args: WorkerRunArgs) -> Result<(), Box<dyn std::error::Error
     .await?;
     let applied = db.migrate().await?;
     tracing::info!(applied, "database migrations complete");
+    if let Ok(seeded) = seed_queue_history(db.pool()).await {
+        if seeded > 0 {
+            tracing::info!(seeded, "seeded queue history");
+        }
+    }
     let blocking = BlockingManager::new(db.pool().clone());
     let shutdown = CancellationToken::new();
     let keys: Vec<String> = if args.all {

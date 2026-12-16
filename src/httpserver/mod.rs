@@ -1,4 +1,5 @@
-use crate::oidc::{AuthSession, OidcClient};
+use crate::auth;
+use crate::oidc::{sign_session_with_secret, verify_session_with_secret, AuthSession, OidcClient};
 use axum::body::Bytes;
 use axum::extract::{Path, RawQuery, State};
 use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
@@ -9,6 +10,7 @@ use axum::{Json, Router};
 use chrono::{DateTime, Utc};
 use serde_json::{json, Value};
 use sqlx::{PgPool, Row};
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 use tokio_util::sync::CancellationToken;
@@ -56,6 +58,14 @@ pub struct AppState {
     pub base_path: String,
     pub webui_dir: Option<PathBuf>,
     pub oidc: Option<Arc<OidcClient>>,
+    pub session_secret: Vec<u8>,
+    pub local_auth_enabled: bool,
+}
+
+impl AppState {
+    fn auth_required(&self) -> bool {
+        self.oidc.is_some() || self.local_auth_enabled
+    }
 }
 
 pub fn build_router(state: AppState) -> Router {
@@ -70,6 +80,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/webui", get(webui_redirect))
         .route("/webui/", get(webui_index))
         .route("/webui/{*path}", get(webui_file))
+        .route("/auth/providers", get(auth_providers))
         .route("/auth/oidc/login", get(auth_oidc_login))
         .route("/auth/oidc/callback", get(auth_oidc_callback))
         .route("/auth/me", get(auth_me))
@@ -181,6 +192,20 @@ async fn graphql_post(State(state): State<AppState>, headers: HeaderMap, body: B
         .cloned()
         .unwrap_or_else(|| json!({}));
     let lower = query.to_ascii_lowercase();
+    let current_session = session_from_headers(&state, &headers);
+    let allows_anonymous = lower.contains("login")
+        || lower.contains("setupinitialadmin")
+        || (lower.contains("auth")
+            && (lower.contains("status") || lower.contains("me") || lower.contains("version")))
+        || lower.contains("authstatus")
+        || lower.contains("authme");
+    if state.auth_required() && current_session.is_none() && !allows_anonymous {
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(json!({ "errors": [{ "message": "unauthorized" }] })),
+        )
+            .into_response();
+    }
     let mut data = serde_json::Map::new();
 
     if lower.contains("torrentcontent") {
@@ -233,9 +258,94 @@ async fn graphql_post(State(state): State<AppState>, headers: HeaderMap, body: B
         data.insert("version".to_string(), json!(env!("CARGO_PKG_VERSION")));
     }
 
-    if lower.contains("auth") {
-        let session = session_from_headers(&state, &headers);
-        let enabled = state.oidc.is_some();
+    if lower.contains("setupinitialadmin") {
+        let username = variables
+            .get("username")
+            .or_else(|| variables.get("input").and_then(|i| i.get("username")))
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        let password = variables
+            .get("password")
+            .or_else(|| variables.get("input").and_then(|i| i.get("password")))
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        match auth::setup_initial_admin(&state.pool, username, password).await {
+            Ok(session) => {
+                let token = sign_session_with_secret(&state.session_secret, &session)
+                    .map_err(|e| e.to_string())
+                    .unwrap_or_default();
+                data.insert(
+                    "auth".to_string(),
+                    json!({
+                        "setupInitialAdmin": {
+                            "token": token,
+                            "user": auth::user_json_from_session(&session)
+                        }
+                    }),
+                );
+            }
+            Err(err) => {
+                return Json(json!({ "errors": [{ "message": err.to_string() }] })).into_response();
+            }
+        }
+    } else if lower.contains("login") && lower.contains("auth") {
+        let username = variables
+            .get("username")
+            .or_else(|| variables.get("input").and_then(|i| i.get("username")))
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        let password = variables
+            .get("password")
+            .or_else(|| variables.get("input").and_then(|i| i.get("password")))
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        match auth::local_login(&state.pool, username, password).await {
+            Ok(session) => {
+                let token = sign_session_with_secret(&state.session_secret, &session)
+                    .map_err(|e| e.to_string())
+                    .unwrap_or_default();
+                data.insert(
+                    "auth".to_string(),
+                    json!({
+                        "login": {
+                            "token": token,
+                            "user": auth::user_json_from_session(&session)
+                        }
+                    }),
+                );
+            }
+            Err(err) => {
+                return Json(json!({ "errors": [{ "message": err.to_string() }] })).into_response();
+            }
+        }
+    } else if lower.contains("createuser") && lower.contains("auth") {
+        let input = variables.get("input").cloned().unwrap_or_else(|| json!({}));
+        let username = input
+            .get("username")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        let password = input
+            .get("password")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        let role = input
+            .get("role")
+            .and_then(Value::as_str)
+            .unwrap_or("read_only");
+        match auth::create_user(&state.pool, username, password, role).await {
+            Ok(session) => {
+                data.insert(
+                    "auth".to_string(),
+                    json!({ "createUser": auth::user_json_from_session(&session) }),
+                );
+            }
+            Err(err) => {
+                return Json(json!({ "errors": [{ "message": err.to_string() }] })).into_response();
+            }
+        }
+    } else if lower.contains("auth") {
+        let session = current_session;
+        let enabled = state.auth_required();
         let authenticated = session.is_some() || !enabled;
         let role = session.as_ref().map(|s| s.role.clone()).unwrap_or_else(|| {
             if enabled {
@@ -258,13 +368,19 @@ async fn graphql_post(State(state): State<AppState>, headers: HeaderMap, body: B
                     "disabled".to_string()
                 }
             });
+        let has_users = auth::count_users(&state.pool).await > 0;
+        let users = if lower.contains("users") {
+            auth::list_users(&state.pool).await
+        } else {
+            Vec::new()
+        };
         data.insert(
             "auth".to_string(),
             json!({
                 "status": {
                     "enabled": enabled,
                     "allowAnonymousRead": false,
-                    "hasUsers": true,
+                    "hasUsers": has_users,
                     "proxyEnabled": false
                 },
                 "me": {
@@ -274,7 +390,7 @@ async fn graphql_post(State(state): State<AppState>, headers: HeaderMap, body: B
                     "username": username,
                     "user": null
                 },
-                "users": [],
+                "users": users,
                 "apiKeys": []
             }),
         );
@@ -303,7 +419,14 @@ async fn graphql_post(State(state): State<AppState>, headers: HeaderMap, body: B
             torrent_map.insert("listSources".to_string(), json!({ "sources": list }));
         }
         if lower.contains("suggesttags") {
-            torrent_map.insert("suggestTags".to_string(), json!({ "suggestions": [] }));
+            let input = variables.get("input").cloned().unwrap_or_else(|| json!({}));
+            let suggestions = query_suggest_tags(&state.pool, &input)
+                .await
+                .unwrap_or_default();
+            torrent_map.insert(
+                "suggestTags".to_string(),
+                json!({ "suggestions": suggestions }),
+            );
         }
         if lower.contains("files") {
             let input = variables.get("input").cloned().unwrap_or_else(|| json!({}));
@@ -428,15 +551,17 @@ async fn graphql_post(State(state): State<AppState>, headers: HeaderMap, body: B
             queue_map.insert("metrics".to_string(), json!({ "buckets": buckets }));
         }
         if lower.contains("jobs") || !lower.contains("metrics") {
-            queue_map.insert(
-                "jobs".to_string(),
-                json!({
-                    "totalCount": 0,
-                    "hasNextPage": false,
-                    "items": [],
-                    "aggregations": { "queue": [], "status": [] }
-                }),
-            );
+            let jobs = query_queue_jobs(&state.pool, &input)
+                .await
+                .unwrap_or_else(|_| {
+                    json!({
+                        "totalCount": 0,
+                        "hasNextPage": false,
+                        "items": [],
+                        "aggregations": { "queue": [], "status": [] }
+                    })
+                });
+            queue_map.insert("jobs".to_string(), jobs);
         }
         data.insert("queue".to_string(), Value::Object(queue_map));
     }
@@ -446,6 +571,153 @@ async fn graphql_post(State(state): State<AppState>, headers: HeaderMap, body: B
             "savedSearch".to_string(),
             json!({ "list": { "items": [] } }),
         );
+    }
+
+    if lower.contains("refreshpeers") {
+        let hashes = variables
+            .get("infoHashes")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        let mut items = Vec::new();
+        for h in hashes {
+            let Some(hex_str) = h.as_str() else { continue };
+            let Ok(id) = hex_str.parse::<crate::protocol::id::Id>() else {
+                items.push(json!({ "infoHash": hex_str, "seeders": null, "leechers": null, "peersUpdatedAt": null, "error": "invalid infoHash" }));
+                continue;
+            };
+            let row: Option<(Option<i32>, Option<i32>)> = sqlx::query_as(
+                "SELECT seeders, leechers FROM torrents_torrent_sources WHERE info_hash = $1 ORDER BY updated_at DESC LIMIT 1",
+            )
+            .bind(&id.0[..])
+            .fetch_optional(&state.pool)
+            .await
+            .unwrap_or(None);
+            let (seeders, leechers) = row.unwrap_or((None, None));
+            items.push(json!({
+                "infoHash": hex_str,
+                "seeders": seeders,
+                "leechers": leechers,
+                "peersUpdatedAt": null,
+                "error": null
+            }));
+        }
+        let mut torrent_map = data
+            .get("torrent")
+            .and_then(Value::as_object)
+            .cloned()
+            .unwrap_or_default();
+        torrent_map.insert("refreshPeers".to_string(), json!({ "items": items }));
+        data.insert("torrent".to_string(), Value::Object(torrent_map));
+    }
+
+    if lower.contains("settags") || lower.contains("puttags") || lower.contains("deletetags") {
+        let hashes: Vec<Vec<u8>> = variables
+            .get("infoHashes")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default()
+            .iter()
+            .filter_map(|v| v.as_str())
+            .filter_map(|h| hex::decode(h).ok())
+            .collect();
+        let tag_names: Vec<String> = variables
+            .get("tagNames")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default()
+            .iter()
+            .filter_map(|v| v.as_str().map(str::to_string))
+            .collect();
+        let is_by_search = lower.contains("bysearch");
+        let mut affected = 0u64;
+        if !is_by_search && !hashes.is_empty() {
+            let now = Utc::now();
+            if lower.contains("settags") {
+                sqlx::query("DELETE FROM torrent_tags WHERE info_hash = ANY($1)")
+                    .bind(&hashes)
+                    .execute(&state.pool)
+                    .await
+                    .ok();
+                for name in &tag_names {
+                    for hash in &hashes {
+                        let res = sqlx::query(
+                            "INSERT INTO torrent_tags (info_hash, name, created_at, updated_at) VALUES ($1, $2, $3, $3) ON CONFLICT DO NOTHING",
+                        )
+                        .bind(hash)
+                        .bind(name)
+                        .bind(now)
+                        .execute(&state.pool)
+                        .await;
+                        if let Ok(res) = res {
+                            affected += res.rows_affected();
+                        }
+                    }
+                }
+            } else if lower.contains("puttags") {
+                for name in &tag_names {
+                    for hash in &hashes {
+                        let res = sqlx::query(
+                            "INSERT INTO torrent_tags (info_hash, name, created_at, updated_at) VALUES ($1, $2, $3, $3) ON CONFLICT DO NOTHING",
+                        )
+                        .bind(hash)
+                        .bind(name)
+                        .bind(now)
+                        .execute(&state.pool)
+                        .await;
+                        if let Ok(res) = res {
+                            affected += res.rows_affected();
+                        }
+                    }
+                }
+            } else if lower.contains("deletetags") {
+                if tag_names.is_empty() {
+                    if let Ok(res) =
+                        sqlx::query("DELETE FROM torrent_tags WHERE info_hash = ANY($1)")
+                            .bind(&hashes)
+                            .execute(&state.pool)
+                            .await
+                    {
+                        affected = res.rows_affected();
+                    }
+                } else {
+                    for name in &tag_names {
+                        if let Ok(res) = sqlx::query(
+                            "DELETE FROM torrent_tags WHERE info_hash = ANY($1) AND name = $2",
+                        )
+                        .bind(&hashes)
+                        .bind(name)
+                        .execute(&state.pool)
+                        .await
+                        {
+                            affected += res.rows_affected();
+                        }
+                    }
+                }
+            }
+        }
+        let mut torrent_map = data
+            .get("torrent")
+            .and_then(Value::as_object)
+            .cloned()
+            .unwrap_or_default();
+        if is_by_search {
+            let key = if lower.contains("settags") {
+                "setTagsBySearch"
+            } else if lower.contains("puttags") {
+                "putTagsBySearch"
+            } else {
+                "deleteTagsBySearch"
+            };
+            torrent_map.insert(key.to_string(), json!({ "affectedCount": affected }));
+        } else if lower.contains("settags") {
+            torrent_map.insert("setTags".to_string(), Value::Null);
+        } else if lower.contains("puttags") {
+            torrent_map.insert("putTags".to_string(), Value::Null);
+        } else {
+            torrent_map.insert("deleteTags".to_string(), Value::Null);
+        }
+        data.insert("torrent".to_string(), Value::Object(torrent_map));
     }
 
     if lower.contains("delete") && lower.contains("torrent") && lower.contains("mutation") {
@@ -482,6 +754,177 @@ async fn graphql_post(State(state): State<AppState>, headers: HeaderMap, body: B
     }
 
     Json(json!({ "data": Value::Object(data) })).into_response()
+}
+
+async fn query_suggest_tags(pool: &PgPool, input: &Value) -> Result<Vec<Value>, sqlx::Error> {
+    let prefix = input
+        .get("prefix")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_string();
+    let exclusions: Vec<String> = input
+        .get("exclusions")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default()
+        .iter()
+        .filter_map(|v| v.as_str().map(str::to_string))
+        .collect();
+    let rows = sqlx::query(
+        r#"SELECT name, count(*)::bigint AS count
+           FROM torrent_tags
+           WHERE ($1::text = '' OR name ILIKE $1 || '%')
+             AND NOT (name = ANY($2::text[]))
+           GROUP BY name
+           ORDER BY count DESC, name
+           LIMIT 20"#,
+    )
+    .bind(prefix)
+    .bind(exclusions)
+    .fetch_all(pool)
+    .await?;
+    Ok(rows
+        .iter()
+        .filter_map(|row| {
+            let name: String = row.try_get("name").ok()?;
+            let count: i64 = row.try_get("count").ok()?;
+            Some(json!({ "name": name, "count": count }))
+        })
+        .collect())
+}
+
+async fn query_queue_jobs(pool: &PgPool, input: &Value) -> Result<Value, sqlx::Error> {
+    let queues = metric_string_list(input, "queues");
+    let statuses = metric_string_list(input, "statuses");
+    let limit = input
+        .get("limit")
+        .and_then(Value::as_i64)
+        .unwrap_or(20)
+        .clamp(1, 500);
+    let page = input
+        .get("page")
+        .and_then(Value::as_i64)
+        .unwrap_or(1)
+        .max(1);
+    let offset = input
+        .get("offset")
+        .and_then(Value::as_i64)
+        .unwrap_or((page - 1) * limit)
+        .max(0);
+    let order_field = input
+        .get("orderBy")
+        .and_then(Value::as_array)
+        .and_then(|a| a.first())
+        .and_then(|o| o.get("field"))
+        .and_then(Value::as_str)
+        .unwrap_or("created_at");
+    let descending = input
+        .get("orderBy")
+        .and_then(Value::as_array)
+        .and_then(|a| a.first())
+        .and_then(|o| o.get("descending"))
+        .and_then(Value::as_bool)
+        .unwrap_or(true);
+    let order_col = match order_field {
+        "ran_at" => "ran_at",
+        "priority" => "priority",
+        _ => "created_at",
+    };
+    let order_dir = if descending { "DESC" } else { "ASC" };
+    let total: i64 = sqlx::query_scalar(
+        r#"SELECT count(*) FROM queue_jobs
+           WHERE ($1::text[] IS NULL OR queue = ANY($1))
+             AND ($2::text[] IS NULL OR status::text = ANY($2))"#,
+    )
+    .bind(&queues)
+    .bind(&statuses)
+    .fetch_one(pool)
+    .await
+    .unwrap_or(0);
+    let sql = format!(
+        r#"SELECT id::text AS id, queue, status::text AS status, payload::text AS payload,
+                  priority, retries, max_retries, run_after, ran_at, error, created_at
+           FROM queue_jobs
+           WHERE ($1::text[] IS NULL OR queue = ANY($1))
+             AND ($2::text[] IS NULL OR status::text = ANY($2))
+           ORDER BY {order_col} {order_dir} NULLS LAST, id
+           LIMIT $3 OFFSET $4"#
+    );
+    let rows = sqlx::query(&sql)
+        .bind(&queues)
+        .bind(&statuses)
+        .bind(limit)
+        .bind(offset)
+        .fetch_all(pool)
+        .await
+        .unwrap_or_default();
+    let mut items = Vec::with_capacity(rows.len());
+    for row in rows {
+        let id: String = row.try_get("id").unwrap_or_default();
+        let queue: String = row.try_get("queue").unwrap_or_default();
+        let status: String = row.try_get("status").unwrap_or_default();
+        let payload: String = row.try_get("payload").unwrap_or_default();
+        let priority: i32 = row.try_get("priority").unwrap_or(0);
+        let retries: i32 = row.try_get("retries").unwrap_or(0);
+        let max_retries: i32 = row.try_get("max_retries").unwrap_or(0);
+        let run_after: DateTime<Utc> = row.try_get("run_after").unwrap_or_else(|_| Utc::now());
+        let ran_at: Option<DateTime<Utc>> = row.try_get("ran_at").ok().flatten();
+        let error: Option<String> = row.try_get("error").ok().flatten();
+        let created_at: DateTime<Utc> = row.try_get("created_at").unwrap_or_else(|_| Utc::now());
+        items.push(json!({
+            "id": id,
+            "queue": queue,
+            "status": status,
+            "payload": payload,
+            "priority": priority,
+            "retries": retries,
+            "maxRetries": max_retries,
+            "runAfter": run_after.to_rfc3339(),
+            "ranAt": ran_at.map(|t| t.to_rfc3339()),
+            "error": error,
+            "createdAt": created_at.to_rfc3339()
+        }));
+    }
+    let queue_aggs = sqlx::query(
+        r#"SELECT queue AS value, count(*)::bigint AS count FROM queue_jobs
+           WHERE ($1::text[] IS NULL OR status::text = ANY($1))
+           GROUP BY queue ORDER BY count DESC, queue"#,
+    )
+    .bind(&statuses)
+    .fetch_all(pool)
+    .await
+    .unwrap_or_default();
+    let queue_aggs: Vec<Value> = queue_aggs
+        .iter()
+        .filter_map(|row| {
+            let value: String = row.try_get("value").ok()?;
+            let count: i64 = row.try_get("count").ok()?;
+            Some(json!({ "value": value.clone(), "label": value, "count": count }))
+        })
+        .collect();
+    let status_aggs = sqlx::query(
+        r#"SELECT status::text AS value, count(*)::bigint AS count FROM queue_jobs
+           WHERE ($1::text[] IS NULL OR queue = ANY($1))
+           GROUP BY status ORDER BY count DESC, value"#,
+    )
+    .bind(&queues)
+    .fetch_all(pool)
+    .await
+    .unwrap_or_default();
+    let status_aggs: Vec<Value> = status_aggs
+        .iter()
+        .filter_map(|row| {
+            let value: String = row.try_get("value").ok()?;
+            let count: i64 = row.try_get("count").ok()?;
+            Some(json!({ "value": value.clone(), "label": value, "count": count }))
+        })
+        .collect();
+    Ok(json!({
+        "totalCount": total,
+        "hasNextPage": offset + limit < total,
+        "items": items,
+        "aggregations": { "queue": queue_aggs, "status": status_aggs }
+    }))
 }
 
 fn metric_datetime(input: &Value, key: &str) -> Option<DateTime<Utc>> {
@@ -680,10 +1123,63 @@ async fn graphql_search(pool: &PgPool, input: &Value) -> Result<Value, sqlx::Err
     }
     rows_q = rows_q.bind(limit).bind(offset);
     let rows = rows_q.fetch_all(pool).await?;
+    let hash_bytes: Vec<Vec<u8>> = rows
+        .iter()
+        .filter_map(|row| row.try_get::<Vec<u8>, _>("info_hash").ok())
+        .collect();
+    let mut tags_by_hash: HashMap<Vec<u8>, Vec<String>> = HashMap::new();
+    let mut sources_by_hash: HashMap<
+        Vec<u8>,
+        Vec<(String, String, Option<i32>, Option<i32>, Option<String>)>,
+    > = HashMap::new();
+    if !hash_bytes.is_empty() {
+        if let Ok(tag_rows) = sqlx::query(
+            "SELECT info_hash, name FROM torrent_tags WHERE info_hash = ANY($1) ORDER BY name",
+        )
+        .bind(&hash_bytes)
+        .fetch_all(pool)
+        .await
+        {
+            for row in tag_rows {
+                if let (Ok(hash), Ok(name)) = (
+                    row.try_get::<Vec<u8>, _>("info_hash"),
+                    row.try_get::<String, _>("name"),
+                ) {
+                    tags_by_hash.entry(hash).or_default().push(name);
+                }
+            }
+        }
+        if let Ok(source_rows) = sqlx::query(
+            r#"SELECT tts.info_hash, tts.source, COALESCE(ts.name, tts.source) AS name,
+                      tts.seeders, tts.leechers, tts.import_id
+               FROM torrents_torrent_sources tts
+               LEFT JOIN torrent_sources ts ON ts.key = tts.source
+               WHERE tts.info_hash = ANY($1)
+               ORDER BY tts.source"#,
+        )
+        .bind(&hash_bytes)
+        .fetch_all(pool)
+        .await
+        {
+            for row in source_rows {
+                if let Ok(hash) = row.try_get::<Vec<u8>, _>("info_hash") {
+                    let source: String = row.try_get("source").unwrap_or_default();
+                    let name: String = row.try_get("name").unwrap_or_else(|_| source.clone());
+                    let seeders: Option<i32> = row.try_get("seeders").ok().flatten();
+                    let leechers: Option<i32> = row.try_get("leechers").ok().flatten();
+                    let import_id: Option<String> = row.try_get("import_id").ok().flatten();
+                    sources_by_hash
+                        .entry(hash)
+                        .or_default()
+                        .push((source, name, seeders, leechers, import_id));
+                }
+            }
+        }
+    }
     let mut items = Vec::new();
     for row in rows {
-        let info_hash: Vec<u8> = row.try_get("info_hash")?;
-        let info_hash = hex::encode(info_hash);
+        let raw_hash: Vec<u8> = row.try_get("info_hash")?;
+        let info_hash = hex::encode(&raw_hash);
         let name: String = row.try_get("name")?;
         let size: i64 = row.try_get("size")?;
         let files_status: String = row.try_get("files_status")?;
@@ -697,8 +1193,35 @@ async fn graphql_search(pool: &PgPool, input: &Value) -> Result<Value, sqlx::Err
         let video_3d: Option<String> = row.try_get("video_3d").ok().flatten();
         let modifier: Option<String> = row.try_get("video_modifier").ok().flatten();
         let release_group: Option<String> = row.try_get("release_group").ok().flatten();
-        let seeders: Option<i32> = row.try_get("seeders").ok().flatten();
-        let leechers: Option<i32> = row.try_get("leechers").ok().flatten();
+        let mut seeders: Option<i32> = row.try_get("seeders").ok().flatten();
+        let mut leechers: Option<i32> = row.try_get("leechers").ok().flatten();
+        let source_entries = sources_by_hash.get(&raw_hash).cloned().unwrap_or_default();
+        if source_entries.is_empty() {
+            let fallback_seeders = seeders;
+            let fallback_leechers = leechers;
+            let _ = (fallback_seeders, fallback_leechers);
+        }
+        for (_, _, s, l, _) in &source_entries {
+            if let Some(s) = s {
+                seeders = Some(seeders.map(|v| v.max(*s)).unwrap_or(*s));
+            }
+            if let Some(l) = l {
+                leechers = Some(leechers.map(|v| v.max(*l)).unwrap_or(*l));
+            }
+        }
+        let tag_names = tags_by_hash.get(&raw_hash).cloned().unwrap_or_default();
+        let sources_json: Vec<Value> = source_entries
+            .iter()
+            .map(|(key, name, seeders, leechers, import_id)| {
+                json!({
+                    "key": key,
+                    "name": name,
+                    "importId": import_id,
+                    "seeders": seeders,
+                    "leechers": leechers
+                })
+            })
+            .collect();
         let published_at: DateTime<Utc> = row.try_get("published_at")?;
         let magnet = format!(
             "magnet:?xt=urn:btih:{}&dn={}",
@@ -741,23 +1264,68 @@ async fn graphql_search(pool: &PgPool, input: &Value) -> Result<Value, sqlx::Err
                 "fileType": null,
                 "fileTypes": null,
                 "files": null,
-                "sources": [{ "key": "dht", "name": "DHT", "importId": null, "seeders": seeders, "leechers": leechers }],
+                "sources": sources_json,
                 "seeders": seeders,
                 "leechers": leechers,
-                "tagNames": [],
+                "tagNames": tag_names,
                 "magnetUri": magnet,
                 "createdAt": created_at.to_rfc3339(),
                 "updatedAt": updated_at.to_rfc3339(),
             }
         }));
     }
+    let content_type_aggs: Vec<Value> = sqlx::query(
+        "SELECT content_type, count(*)::bigint AS count FROM torrent_contents GROUP BY content_type ORDER BY count DESC",
+    )
+    .fetch_all(pool)
+    .await
+    .unwrap_or_default()
+    .into_iter()
+    .filter_map(|row| {
+        let value: Option<String> = row.try_get("content_type").ok().flatten();
+        let count: i64 = row.try_get("count").ok()?;
+        let label = value.clone().unwrap_or_else(|| "unknown".to_string());
+        Some(json!({ "value": value, "label": label, "count": count, "isEstimate": false }))
+    })
+    .collect();
+    let source_aggs: Vec<Value> = sqlx::query(
+        r#"SELECT tts.source AS value, COALESCE(ts.name, tts.source) AS label, count(*)::bigint AS count
+           FROM torrents_torrent_sources tts
+           LEFT JOIN torrent_sources ts ON ts.key = tts.source
+           GROUP BY tts.source, ts.name ORDER BY count DESC, value"#,
+    )
+    .fetch_all(pool)
+    .await
+    .unwrap_or_default()
+    .into_iter()
+    .filter_map(|row| {
+        let value: String = row.try_get("value").ok()?;
+        let label: String = row.try_get("label").unwrap_or_else(|_| value.clone());
+        let count: i64 = row.try_get("count").ok()?;
+        Some(json!({ "value": value, "label": label, "count": count, "isEstimate": false }))
+    })
+    .collect();
+    let tag_aggs: Vec<Value> = sqlx::query(
+        "SELECT name, count(*)::bigint AS count FROM torrent_tags GROUP BY name ORDER BY count DESC, name",
+    )
+    .fetch_all(pool)
+    .await
+    .unwrap_or_default()
+    .into_iter()
+    .filter_map(|row| {
+        let value: String = row.try_get("name").ok()?;
+        let count: i64 = row.try_get("count").ok()?;
+        Some(json!({ "value": value.clone(), "label": value, "count": count, "isEstimate": false }))
+    })
+    .collect();
     Ok(json!({
         "totalCount": total_count,
         "totalCountIsEstimate": false,
         "hasNextPage": offset + limit < total_count,
         "items": items,
         "aggregations": {
-            "contentType": [], "torrentSource": [], "torrentTag": [], "torrentFileType": [],
+            "contentType": content_type_aggs, "torrentSource": source_aggs,
+            "torrentTag": tag_aggs, "torrentFileType": [],
             "language": [], "genre": [], "releaseYear": [], "videoResolution": [], "videoSource": []
         }
     }))
@@ -1251,7 +1819,6 @@ async fn serve_webui_file(state: &AppState, path: &str) -> Response {
 }
 
 fn session_from_headers(state: &AppState, headers: &HeaderMap) -> Option<AuthSession> {
-    let oidc = state.oidc.as_ref()?;
     let mut token = None;
     if let Some(cookie_header) = headers.get(header::COOKIE).and_then(|v| v.to_str().ok()) {
         for part in cookie_header.split(';') {
@@ -1274,7 +1841,7 @@ fn session_from_headers(state: &AppState, headers: &HeaderMap) -> Option<AuthSes
             }
         }
     }
-    token.and_then(|t| oidc.verify_session(&t))
+    token.and_then(|t| verify_session_with_secret(&state.session_secret, &t))
 }
 
 fn redirect_base(_state: &AppState, headers: &HeaderMap) -> String {
@@ -1302,6 +1869,14 @@ fn redirect_base(_state: &AppState, headers: &HeaderMap) -> String {
         .map(|v| normalize_base_path(&v))
         .unwrap_or_default();
     format!("{}://{}{}", proto, host, base_path)
+}
+
+async fn auth_providers(State(state): State<AppState>) -> Json<Value> {
+    Json(json!({
+        "authEnabled": state.auth_required(),
+        "oidcEnabled": state.oidc.is_some(),
+        "localEnabled": state.auth_required(),
+    }))
 }
 
 async fn auth_oidc_login(State(state): State<AppState>, headers: HeaderMap) -> Response {
@@ -1366,7 +1941,7 @@ async fn auth_oidc_callback(State(state): State<AppState>, RawQuery(query): RawQ
                 .into_response();
         }
     };
-    let token = match oidc.sign_session(&session) {
+    let token = match sign_session_with_secret(&state.session_secret, &session) {
         Ok(t) => t,
         Err(err) => {
             return (
@@ -1391,7 +1966,7 @@ async fn auth_oidc_callback(State(state): State<AppState>, RawQuery(query): RawQ
 
 async fn auth_me(State(state): State<AppState>, headers: HeaderMap) -> Json<Value> {
     let session = session_from_headers(&state, &headers);
-    let enabled = state.oidc.is_some();
+    let enabled = state.auth_required();
     Json(json!({
         "enabled": enabled,
         "authenticated": session.is_some() || !enabled,
@@ -1416,10 +1991,9 @@ async fn auth_middleware(
     req: axum::extract::Request,
     next: Next,
 ) -> Response {
-    let Some(oidc_enabled) = state.oidc.as_ref().map(|_| ()) else {
+    if !state.auth_required() {
         return next.run(req).await;
-    };
-    let _ = oidc_enabled;
+    }
     let path = req.uri().path().to_string();
     let relative = if !state.base_path.is_empty() {
         path.strip_prefix(&state.base_path)
@@ -1431,7 +2005,8 @@ async fn auth_middleware(
     if relative.starts_with("/auth/")
         || relative == "/status"
         || relative == "/favicon.ico"
-        || relative.starts_with("/webui/assets/")
+        || relative.starts_with("/webui")
+        || relative.starts_with("/graphql")
         || relative.ends_with(".svg")
         || relative.ends_with(".png")
     {
@@ -1439,21 +2014,10 @@ async fn auth_middleware(
     }
     let session = session_from_headers(&state, req.headers());
     if session.is_none() {
-        if relative == "/" || relative == "/webui" || relative == "/webui/" {
-            let location = format!("{}/auth/oidc/login", state.base_path);
-            if let Ok(value) = HeaderValue::from_str(&location) {
-                let mut response = (StatusCode::FOUND, "").into_response();
-                response.headers_mut().insert(header::LOCATION, value);
-                return response;
-            }
-        }
         if relative.starts_with("/torznab") {
             return torznab_xml_error(StatusCode::UNAUTHORIZED, 100, "Incorrect user credentials");
         }
-        if relative.starts_with("/graphql")
-            || relative.starts_with("/import")
-            || relative.starts_with("/metrics")
-        {
+        if relative.starts_with("/import") || relative.starts_with("/metrics") {
             return (StatusCode::UNAUTHORIZED, "unauthorized\n").into_response();
         }
     }
@@ -1478,11 +2042,20 @@ pub async fn serve(
     if oidc.is_some() {
         tracing::info!("OIDC authentication enabled");
     }
+    let _ = auth::ensure_initial_admin(&pool).await;
+    let session_secret =
+        auth::load_or_create_session_secret(&pool, oidc.as_ref().map(|o| o.session_secret())).await;
+    let local_auth_enabled = auth::env_flag("AUTH_ENABLED")
+        || std::env::var("AUTH_INITIAL_ADMIN_USERNAME")
+            .map(|v| !v.trim().is_empty())
+            .unwrap_or(false);
     let state = AppState {
         pool,
         base_path: config.normalized_base_path(),
         webui_dir: config.webui_dir,
         oidc: oidc.map(Arc::new),
+        session_secret,
+        local_auth_enabled,
     };
     let router = build_router(state);
     let bind_addr = if config.local_address.starts_with(':') {
@@ -1533,6 +2106,8 @@ mod tests {
             base_path: "/bitmagnet".to_string(),
             webui_dir: None,
             oidc: None,
+            session_secret: b"test-session-secret".to_vec(),
+            local_auth_enabled: false,
         };
         let app = build_router(state);
         let res = app
@@ -1575,6 +2150,8 @@ mod tests {
             base_path: String::new(),
             webui_dir: None,
             oidc: Some(oidc.clone()),
+            session_secret: oidc.session_secret().to_vec(),
+            local_auth_enabled: true,
         };
         let app = build_router(state);
 
@@ -1600,11 +2177,7 @@ mod tests {
             )
             .await
             .unwrap();
-        assert_eq!(res.status(), StatusCode::FOUND);
-        assert_eq!(
-            res.headers().get("location").unwrap().to_str().unwrap(),
-            "/auth/oidc/login"
-        );
+        assert_eq!(res.status(), StatusCode::OK);
 
         let session = AuthSession {
             sub: "u1".to_string(),
@@ -1636,6 +2209,8 @@ mod tests {
             base_path: String::new(),
             webui_dir: None,
             oidc: None,
+            session_secret: b"test-session-secret".to_vec(),
+            local_auth_enabled: false,
         };
         let app = build_router(state);
         let res = app

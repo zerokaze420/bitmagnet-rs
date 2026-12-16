@@ -1,4 +1,5 @@
 #![recursion_limit = "512"]
+pub mod auth;
 pub mod blocking;
 pub mod classifier;
 pub mod database;

@@ -1,1 +1,0 @@
-import{r,j as m}from"./tanstack-CyRravYT.js";import{aM as a}from"./ui-CoFpyo4s.js";import{m as t}from"./index-DT32LjUl.js";const i=r.forwardRef(({className:e,...s},o)=>m.jsx(a,{ref:o,className:t("text-sm font-medium leading-none peer-disabled:cursor-not-allowed peer-disabled:opacity-70",e),...s}));i.displayName=a.displayName;export{i as L};

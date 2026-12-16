@@ -1,4 +1,4 @@
-import { useState, type FormEvent } from "react";
+import { useEffect, useState, type FormEvent } from "react";
 import { useLocation, useNavigate } from "@tanstack/react-router";
 import { LogIn, UserPlus } from "lucide-react";
 import { useTranslation } from "react-i18next";
@@ -14,6 +14,7 @@ import {
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { useAuth } from "@/lib/auth/auth-context";
+import { getAuthProvidersEndpoint, getOidcLoginEndpoint } from "@/lib/env";
 
 export function LoginPage() {
   const { t } = useTranslation();
@@ -26,6 +27,27 @@ export function LoginPage() {
   const [confirmPassword, setConfirmPassword] = useState("");
   const [submitting, setSubmitting] = useState(false);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
+  const [providers, setProviders] = useState<{
+    oidcEnabled: boolean;
+    localEnabled: boolean;
+  }>({ oidcEnabled: false, localEnabled: true });
+
+  useEffect(() => {
+    let active = true;
+    void fetch(getAuthProvidersEndpoint())
+      .then((res) => (res.ok ? res.json() : null))
+      .then((data) => {
+        if (!active || !data) return;
+        setProviders({
+          oidcEnabled: Boolean(data.oidcEnabled),
+          localEnabled: data.localEnabled !== false,
+        });
+      })
+      .catch(() => {});
+    return () => {
+      active = false;
+    };
+  }, []);
 
   const isInitialSetup =
     auth.state.enabled && auth.state.loaded && !auth.state.hasUsers;
@@ -149,6 +171,20 @@ export function LoginPage() {
               </span>
             </Button>
           </form>
+          {providers.oidcEnabled ? (
+            <>
+              <div className="my-4 flex items-center gap-3 text-xs text-muted-foreground">
+                <span className="h-px flex-1 bg-border" />
+                <span>or</span>
+                <span className="h-px flex-1 bg-border" />
+              </div>
+              <Button asChild variant="outline" className="w-full">
+                <a href={getOidcLoginEndpoint()}>
+                  {t("auth.oidc_login", { defaultValue: "使用懒猫 OIDC 登录" })}
+                </a>
+              </Button>
+            </>
+          ) : null}
         </CardContent>
       </Card>
     </div>

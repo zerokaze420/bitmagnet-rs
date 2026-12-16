@@ -396,41 +396,49 @@ impl OidcClient {
         Ok(jwks)
     }
 
+    pub fn session_secret(&self) -> &[u8] {
+        &self.session_secret
+    }
+
     pub fn sign_session(&self, session: &AuthSession) -> Result<String, OidcError> {
-        let now = chrono::Utc::now().timestamp();
-        let claims = SessionClaims {
-            sub: session.sub.clone(),
-            username: session.username.clone(),
-            role: session.role.clone(),
-            auth_method: session.auth_method.clone(),
-            iss: SESSION_ISSUER.to_string(),
-            iat: now,
-            exp: now + 7 * 24 * 60 * 60,
-        };
-        encode(
-            &Header::new(Algorithm::HS256),
-            &claims,
-            &EncodingKey::from_secret(&self.session_secret),
-        )
-        .map_err(|e| OidcError::InvalidToken(e.to_string()))
+        sign_session_with_secret(&self.session_secret, session)
     }
 
     pub fn verify_session(&self, token: &str) -> Option<AuthSession> {
-        let mut validation = Validation::new(Algorithm::HS256);
-        validation.set_issuer(&[SESSION_ISSUER]);
-        let data = decode::<SessionClaims>(
-            token,
-            &DecodingKey::from_secret(&self.session_secret),
-            &validation,
-        )
-        .ok()?;
-        Some(AuthSession {
-            sub: data.claims.sub,
-            username: data.claims.username,
-            role: data.claims.role,
-            auth_method: data.claims.auth_method,
-        })
+        verify_session_with_secret(&self.session_secret, token)
     }
+}
+
+pub fn sign_session_with_secret(secret: &[u8], session: &AuthSession) -> Result<String, OidcError> {
+    let now = chrono::Utc::now().timestamp();
+    let claims = SessionClaims {
+        sub: session.sub.clone(),
+        username: session.username.clone(),
+        role: session.role.clone(),
+        auth_method: session.auth_method.clone(),
+        iss: SESSION_ISSUER.to_string(),
+        iat: now,
+        exp: now + 7 * 24 * 60 * 60,
+    };
+    encode(
+        &Header::new(Algorithm::HS256),
+        &claims,
+        &EncodingKey::from_secret(secret),
+    )
+    .map_err(|e| OidcError::InvalidToken(e.to_string()))
+}
+
+pub fn verify_session_with_secret(secret: &[u8], token: &str) -> Option<AuthSession> {
+    let mut validation = Validation::new(Algorithm::HS256);
+    validation.set_issuer(&[SESSION_ISSUER]);
+    let data =
+        decode::<SessionClaims>(token, &DecodingKey::from_secret(secret), &validation).ok()?;
+    Some(AuthSession {
+        sub: data.claims.sub,
+        username: data.claims.username,
+        role: data.claims.role,
+        auth_method: data.claims.auth_method,
+    })
 }
 
 fn is_admin_claims(claims: &Value) -> bool {

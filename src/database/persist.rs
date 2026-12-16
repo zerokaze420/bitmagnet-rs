@@ -337,8 +337,49 @@ pub async fn persist_torrents(
         .await?;
     }
 
+    let job_payload = serde_json::json!({
+        "InfoHashes": models.iter().map(|m| m.info_hash.to_hex()).collect::<Vec<_>>()
+    })
+    .to_string();
+    sqlx::query(
+        r#"INSERT INTO queue_jobs
+           (fingerprint, queue, status, payload, retries, max_retries, run_after, ran_at,
+            error, deadline, archival_duration, created_at, priority)
+           VALUES ($1, 'process_torrent', 'processed', $2::jsonb, 0, 2, $3, $3, NULL, NULL,
+                   interval '1 day', $3, 20)"#,
+    )
+    .bind(format!(
+        "processed:{}:{}",
+        Utc::now().timestamp_nanos_opt().unwrap_or(0),
+        Id::random()
+    ))
+    .bind(job_payload)
+    .bind(Utc::now())
+    .execute(&mut *tx)
+    .await?;
+
     tx.commit().await?;
     Ok(models.len())
+}
+
+pub async fn seed_queue_history(pool: &PgPool) -> Result<u64, sqlx::Error> {
+    let result = sqlx::query(
+        r#"INSERT INTO queue_jobs
+           (fingerprint, queue, status, payload, retries, max_retries, run_after, ran_at,
+            error, deadline, archival_duration, created_at, priority)
+           SELECT gen_random_uuid()::text,
+                  'process_torrent',
+                  'processed',
+                  jsonb_build_object('InfoHashes', jsonb_build_array(encode(t.info_hash, 'hex'))),
+                  0, 2, t.created_at, COALESCE(t.updated_at, t.created_at), NULL, NULL,
+                  interval '1 day', t.created_at, 20
+           FROM torrents t
+           WHERE NOT EXISTS (SELECT 1 FROM queue_jobs WHERE queue = 'process_torrent')
+           LIMIT 5000"#,
+    )
+    .execute(pool)
+    .await?;
+    Ok(result.rows_affected())
 }
 
 pub async fn persist_discovered_torrents(

@@ -32,6 +32,7 @@ import {
 } from "@/components/ui/dropdown-menu";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { VersionBadge } from "@/components/version/version-badge";
+import { LoginPage } from "@/features/auth/login-page";
 
 import { useAuth } from "@/lib/auth/auth-context";
 import { availableLanguages, setAppLanguage, type LanguageId } from "@/lib/i18n";
@@ -62,6 +63,16 @@ export function AppLayout({ children }: { children: ReactNode }) {
     await auth.logout();
     await navigate({ to: "/torrents" });
   };
+
+  if (auth.requiresLogin && pathname !== "/login") {
+    return (
+      <div className="flex min-h-screen items-center justify-center bg-background p-4 text-foreground">
+        <div className="w-full max-w-md">
+          <LoginPage />
+        </div>
+      </div>
+    );
+  }
 
   const themeOptions: Array<{ value: ThemePreference; label: string; icon: typeof Sun }> = [
     { value: "light", label: "Light", icon: Sun },

@@ -54,3 +54,17 @@ export const getRouterBasepath = (): string => {
     return "/";
   }
 };
+
+export const getAuthProvidersEndpoint = (): string => {
+  if (import.meta.env.DEV) {
+    return "/auth/providers";
+  }
+  return new URL("../auth/providers", getDocumentBaseUri()).toString();
+};
+
+export const getOidcLoginEndpoint = (): string => {
+  if (import.meta.env.DEV) {
+    return "/auth/oidc/login";
+  }
+  return new URL("../auth/oidc/login", getDocumentBaseUri()).toString();
+};
