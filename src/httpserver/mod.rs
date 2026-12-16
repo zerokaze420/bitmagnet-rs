@@ -282,8 +282,8 @@ async fn graphql_post(State(state): State<AppState>, headers: HeaderMap, body: B
 
     if lower.contains("listsources")
         || lower.contains("suggesttags")
-        || lower.contains("files")
-        || lower.contains("metrics")
+        || lower.contains("files(")
+        || (lower.contains("metrics") && lower.contains("torrent"))
     {
         let mut torrent_map = data
             .get("torrent")
@@ -306,10 +306,7 @@ async fn graphql_post(State(state): State<AppState>, headers: HeaderMap, body: B
             torrent_map.insert("suggestTags".to_string(), json!({ "suggestions": [] }));
         }
         if lower.contains("files") {
-            let input = variables
-                .get("input")
-                .cloned()
-                .unwrap_or_else(|| json!({}));
+            let input = variables.get("input").cloned().unwrap_or_else(|| json!({}));
             let hashes: Vec<String> = input
                 .get("infoHashes")
                 .and_then(Value::as_array)
@@ -323,16 +320,17 @@ async fn graphql_post(State(state): State<AppState>, headers: HeaderMap, body: B
                 .and_then(Value::as_i64)
                 .unwrap_or(10)
                 .clamp(1, 500);
-            let page = input.get("page").and_then(Value::as_i64).unwrap_or(1).max(1);
+            let page = input
+                .get("page")
+                .and_then(Value::as_i64)
+                .unwrap_or(1)
+                .max(1);
             let offset = input
                 .get("offset")
                 .and_then(Value::as_i64)
                 .unwrap_or((page - 1) * limit)
                 .max(0);
-            let bytes: Vec<Vec<u8>> = hashes
-                .iter()
-                .filter_map(|h| hex::decode(h).ok())
-                .collect();
+            let bytes: Vec<Vec<u8>> = hashes.iter().filter_map(|h| hex::decode(h).ok()).collect();
             let total: i64 = if bytes.is_empty() {
                 0
             } else {
@@ -386,8 +384,12 @@ async fn graphql_post(State(state): State<AppState>, headers: HeaderMap, body: B
                 }),
             );
         }
-        if lower.contains("metrics") {
-            torrent_map.insert("metrics".to_string(), json!({ "buckets": [] }));
+        if lower.contains("metrics") && lower.contains("torrent") && !lower.contains("queue") {
+            let input = variables.get("input").cloned().unwrap_or_else(|| json!({}));
+            let buckets = query_torrent_metrics(&state.pool, &input)
+                .await
+                .unwrap_or_default();
+            torrent_map.insert("metrics".to_string(), json!({ "buckets": buckets }));
         }
         if !torrent_map.is_empty() {
             data.insert("torrent".to_string(), Value::Object(torrent_map));
@@ -395,17 +397,11 @@ async fn graphql_post(State(state): State<AppState>, headers: HeaderMap, body: B
     }
 
     if lower.contains("bittorrent") {
-        data.insert(
-            "bittorrent".to_string(),
-            json!({ "clients": [] }),
-        );
+        data.insert("bittorrent".to_string(), json!({ "clients": [] }));
     }
 
     if lower.contains("rssfeed") {
-        data.insert(
-            "rssFeed".to_string(),
-            json!({ "list": { "items": [] } }),
-        );
+        data.insert("rssFeed".to_string(), json!({ "list": { "items": [] } }));
     }
 
     if lower.contains("prowlarr") {
@@ -423,18 +419,26 @@ async fn graphql_post(State(state): State<AppState>, headers: HeaderMap, body: B
     }
 
     if lower.contains("queue") {
-        data.insert(
-            "queue".to_string(),
-            json!({
-                "metrics": { "buckets": [] },
-                "jobs": {
+        let input = variables.get("input").cloned().unwrap_or_else(|| json!({}));
+        let mut queue_map = serde_json::Map::new();
+        if lower.contains("metrics") {
+            let buckets = query_queue_metrics(&state.pool, &input)
+                .await
+                .unwrap_or_default();
+            queue_map.insert("metrics".to_string(), json!({ "buckets": buckets }));
+        }
+        if lower.contains("jobs") || !lower.contains("metrics") {
+            queue_map.insert(
+                "jobs".to_string(),
+                json!({
                     "totalCount": 0,
                     "hasNextPage": false,
                     "items": [],
                     "aggregations": { "queue": [], "status": [] }
-                }
-            }),
-        );
+                }),
+            );
+        }
+        data.insert("queue".to_string(), Value::Object(queue_map));
     }
 
     if lower.contains("savedsearch") {
@@ -478,6 +482,128 @@ async fn graphql_post(State(state): State<AppState>, headers: HeaderMap, body: B
     }
 
     Json(json!({ "data": Value::Object(data) })).into_response()
+}
+
+fn metric_datetime(input: &Value, key: &str) -> Option<DateTime<Utc>> {
+    input
+        .get(key)
+        .and_then(Value::as_str)
+        .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
+        .map(|d| d.with_timezone(&Utc))
+}
+
+fn metric_bucket_duration(input: &Value) -> &'static str {
+    match input.get("bucketDuration").and_then(Value::as_str) {
+        Some("minute") => "minute",
+        Some("day") => "day",
+        _ => "hour",
+    }
+}
+
+fn metric_string_list(input: &Value, key: &str) -> Option<Vec<String>> {
+    let values: Vec<String> = input
+        .get(key)
+        .and_then(Value::as_array)?
+        .iter()
+        .filter_map(|v| v.as_str().map(str::to_string))
+        .collect();
+    if values.is_empty() {
+        None
+    } else {
+        Some(values)
+    }
+}
+
+async fn query_torrent_metrics(pool: &PgPool, input: &Value) -> Result<Vec<Value>, sqlx::Error> {
+    let duration = metric_bucket_duration(input);
+    let start = metric_datetime(input, "startTime");
+    let end = metric_datetime(input, "endTime");
+    let sources = metric_string_list(input, "sources");
+    let rows = sqlx::query(
+        r#"SELECT source,
+                  date_trunc($1, updated_at) AS bucket,
+                  (updated_at > created_at + interval '1 hour') AS updated,
+                  count(*)::bigint AS count
+           FROM torrents_torrent_sources
+           WHERE ($2::timestamptz IS NULL OR updated_at >= $2)
+             AND ($3::timestamptz IS NULL OR updated_at <= $3)
+             AND ($4::text[] IS NULL OR source = ANY($4))
+           GROUP BY source, bucket, updated
+           ORDER BY source, bucket, updated"#,
+    )
+    .bind(duration)
+    .bind(start)
+    .bind(end)
+    .bind(sources)
+    .fetch_all(pool)
+    .await?;
+    let mut buckets = Vec::with_capacity(rows.len());
+    for row in rows {
+        let source: String = row.try_get("source")?;
+        let bucket: DateTime<Utc> = row.try_get("bucket")?;
+        let updated: bool = row.try_get("updated")?;
+        let count: i64 = row.try_get("count")?;
+        buckets.push(json!({
+            "source": source,
+            "bucket": bucket.to_rfc3339(),
+            "updated": updated,
+            "count": count
+        }));
+    }
+    Ok(buckets)
+}
+
+async fn query_queue_metrics(pool: &PgPool, input: &Value) -> Result<Vec<Value>, sqlx::Error> {
+    let duration = metric_bucket_duration(input);
+    let start = metric_datetime(input, "startTime");
+    let end = metric_datetime(input, "endTime");
+    let queues = metric_string_list(input, "queues");
+    let statuses = metric_string_list(input, "statuses");
+    let rows = sqlx::query(
+        r#"SELECT queue,
+                  status::text AS status,
+                  date_trunc($1, created_at) AS created_at_bucket,
+                  CASE WHEN ran_at IS NULL THEN NULL ELSE date_trunc($1, ran_at) END AS ran_at_bucket,
+                  count(*)::bigint AS count,
+                  SUM(EXTRACT(EPOCH FROM (ran_at - run_after)))::double precision AS latency_seconds
+           FROM queue_jobs
+           WHERE ($2::timestamptz IS NULL OR status::text <> 'pending' OR created_at >= $2)
+             AND ($2::timestamptz IS NULL OR status::text = 'pending' OR ran_at >= $2)
+             AND ($3::timestamptz IS NULL OR status::text <> 'pending' OR created_at <= $3)
+             AND ($3::timestamptz IS NULL OR status::text = 'pending' OR ran_at <= $3)
+             AND ($4::text[] IS NULL OR queue = ANY($4))
+             AND ($5::text[] IS NULL OR status::text = ANY($5))
+           GROUP BY queue, status, created_at_bucket, ran_at_bucket
+           ORDER BY queue, status, created_at_bucket, ran_at_bucket"#,
+    )
+    .bind(duration)
+    .bind(start)
+    .bind(end)
+    .bind(queues)
+    .bind(statuses)
+    .fetch_all(pool)
+    .await?;
+    let mut buckets = Vec::with_capacity(rows.len());
+    for row in rows {
+        let queue: String = row.try_get("queue")?;
+        let status: String = row.try_get("status")?;
+        let created_bucket: DateTime<Utc> = row.try_get("created_at_bucket")?;
+        let ran_bucket: Option<DateTime<Utc>> = row.try_get("ran_at_bucket")?;
+        let count: i64 = row.try_get("count")?;
+        let latency_seconds: Option<f64> = row.try_get("latency_seconds")?;
+        let latency = latency_seconds
+            .filter(|v| *v > 0.0)
+            .map(|v| format!("{v:.3}s"));
+        buckets.push(json!({
+            "queue": queue,
+            "status": status,
+            "createdAtBucket": created_bucket.to_rfc3339(),
+            "ranAtBucket": ran_bucket.map(|b| b.to_rfc3339()),
+            "count": count,
+            "latency": latency
+        }));
+    }
+    Ok(buckets)
 }
 
 async fn graphql_search(pool: &PgPool, input: &Value) -> Result<Value, sqlx::Error> {
