@@ -31,6 +31,32 @@ cargo run --release -- worker run --keys=http_server,dht_crawler \
 
 打开 `http://localhost:3333/webui/`。
 
+## Docker 部署
+
+```bash
+docker network create bitmagnet
+
+docker run -d --name bitmagnet-db --network bitmagnet --restart unless-stopped \
+  -e POSTGRES_PASSWORD=postgres -e POSTGRES_DB=bitmagnet -e POSTGRES_USER=postgres \
+  -v bitmagnet-pg:/var/lib/postgresql/data postgres:16-alpine
+
+docker run -d --name bitmagnet --network bitmagnet --restart unless-stopped \
+  -p 3333:3333 -p 3334:3334/udp \
+  -e DATABASE_URL="postgres://postgres:postgres@bitmagnet-db:5432/bitmagnet?sslmode=disable" \
+  -e RUST_LOG=info \
+  docker.io/erfu81856/bitmagnet-rs:0.2.7 \
+  worker run --all
+```
+
+打开 `http://localhost:3333/webui/`。如需使用懒猫 OIDC，可设置：
+
+```bash
+-e OIDC_REDIRECT_PATH=/auth/oidc/callback \
+-e OIDC_CLIENT_ID=... -e OIDC_CLIENT_SECRET=... -e OIDC_ISSUER_URI=...
+```
+
+也可以使用 `ghcr.io/zerokaze420/bitmagnet-rs:latest`（由 GitHub Actions 自动构建）。
+
 ## 懒猫微服 LPK
 
 ```bash
