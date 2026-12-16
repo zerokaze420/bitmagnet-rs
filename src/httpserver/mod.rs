@@ -179,62 +179,69 @@ async fn graphql_post(State(state): State<AppState>, headers: HeaderMap, body: B
         .cloned()
         .unwrap_or_else(|| json!({}));
     let lower = query.to_ascii_lowercase();
+    let mut data = serde_json::Map::new();
 
-    let data = if lower.contains("torrentcontent")
-        && (lower.contains("search") || lower.contains("query"))
-    {
+    if lower.contains("torrentcontent") {
         let input = variables
             .get("input")
             .or_else(|| variables.get("search"))
             .cloned()
             .unwrap_or_else(|| json!({}));
-        let result = graphql_search(&state.pool, &input).await;
-        match result {
-            Ok(v) => json!({ "torrentContent": { "search": v } }),
+        match graphql_search(&state.pool, &input).await {
+            Ok(v) => {
+                data.insert("torrentContent".to_string(), json!({ "search": v }));
+            }
             Err(err) => {
                 return Json(json!({ "errors": [{ "message": err.to_string() }] })).into_response();
             }
         }
-    } else if lower.contains("listsources") {
-        let sources: Vec<(String, String)> =
-            sqlx::query_as("SELECT key, name FROM torrent_sources ORDER BY key")
-                .fetch_all(&state.pool)
-                .await
-                .unwrap_or_default();
-        let list: Vec<Value> = sources
-            .into_iter()
-            .map(|(key, name)| json!({ "key": key, "name": name }))
-            .collect();
-        json!({ "torrent": { "listSources": { "sources": list } } })
-    } else if lower.contains("workers") {
-        json!({ "workers": { "listAll": { "workers": [
-            { "key": "dht_crawler", "started": true },
-            { "key": "http_server", "started": true }
-        ] } } })
-    } else if lower.contains("health") {
+    }
+
+    if lower.contains("health") {
         let ok = sqlx::query_scalar::<_, i32>("SELECT 1")
             .fetch_one(&state.pool)
             .await
             .is_ok();
-        json!({ "health": {
-            "status": if ok { "up" } else { "down" },
-            "checks": [{ "key": "postgres", "status": if ok { "up" } else { "down" }, "timestamp": Utc::now().to_rfc3339(), "error": null }]
-        } })
-    } else if lower.contains("queue") {
-        json!({ "queue": {
-            "metrics": { "pending": 0, "processed": 0, "failed": 0, "retry": 0 },
-            "jobs": { "totalCount": 0, "items": [] }
-        } })
-    } else if lower.contains("savedsearch") {
-        json!({ "savedSearch": { "list": { "items": [] } } })
-    } else if lower.contains("auth") {
+        let status = if ok { "up" } else { "down" };
+        data.insert(
+            "health".to_string(),
+            json!({
+                "status": status,
+                "checks": [{
+                    "key": "postgres",
+                    "status": status,
+                    "timestamp": Utc::now().to_rfc3339(),
+                    "error": null
+                }]
+            }),
+        );
+    }
+
+    if lower.contains("workers") {
+        data.insert(
+            "workers".to_string(),
+            json!({ "listAll": { "workers": [
+                { "key": "dht_crawler", "started": true },
+                { "key": "http_server", "started": true }
+            ] } }),
+        );
+    }
+
+    if lower.contains("version") {
+        data.insert("version".to_string(), json!(env!("CARGO_PKG_VERSION")));
+    }
+
+    if lower.contains("auth") {
         let session = session_from_headers(&state, &headers);
         let enabled = state.oidc.is_some();
         let authenticated = session.is_some() || !enabled;
-        let role = session
-            .as_ref()
-            .map(|s| s.role.clone())
-            .unwrap_or_else(|| "admin".to_string());
+        let role = session.as_ref().map(|s| s.role.clone()).unwrap_or_else(|| {
+            if enabled {
+                "read_only".to_string()
+            } else {
+                "admin".to_string()
+            }
+        });
         let username = session
             .as_ref()
             .map(|s| s.username.clone())
@@ -242,25 +249,79 @@ async fn graphql_post(State(state): State<AppState>, headers: HeaderMap, body: B
         let auth_method = session
             .as_ref()
             .map(|s| s.auth_method.clone())
-            .unwrap_or_else(|| "none".to_string());
-        json!({ "auth": {
-            "status": {
-                "enabled": enabled,
-                "allowAnonymousRead": false,
-                "hasUsers": true,
-                "proxyEnabled": false
-            },
-            "me": {
-                "authenticated": authenticated,
-                "authMethod": auth_method,
-                "role": role,
-                "username": username,
-                "user": null
-            },
-            "users": [],
-            "apiKeys": []
-        } })
-    } else if lower.contains("delete") && lower.contains("torrent") {
+            .unwrap_or_else(|| {
+                if enabled {
+                    "none".to_string()
+                } else {
+                    "disabled".to_string()
+                }
+            });
+        data.insert(
+            "auth".to_string(),
+            json!({
+                "status": {
+                    "enabled": enabled,
+                    "allowAnonymousRead": false,
+                    "hasUsers": true,
+                    "proxyEnabled": false
+                },
+                "me": {
+                    "authenticated": authenticated,
+                    "authMethod": auth_method,
+                    "role": role,
+                    "username": username,
+                    "user": null
+                },
+                "users": [],
+                "apiKeys": []
+            }),
+        );
+    }
+
+    if lower.contains("listsources")
+        || lower.contains("suggesttags")
+        || lower.contains("files(")
+        || lower.contains("queue")
+    {
+        let mut torrent_map = serde_json::Map::new();
+        if lower.contains("listsources") {
+            let sources: Vec<(String, String)> =
+                sqlx::query_as("SELECT key, name FROM torrent_sources ORDER BY key")
+                    .fetch_all(&state.pool)
+                    .await
+                    .unwrap_or_default();
+            let list: Vec<Value> = sources
+                .into_iter()
+                .map(|(key, name)| json!({ "key": key, "name": name }))
+                .collect();
+            torrent_map.insert("listSources".to_string(), json!({ "sources": list }));
+        }
+        if lower.contains("suggesttags") {
+            torrent_map.insert("suggestTags".to_string(), json!({ "suggestions": [] }));
+        }
+        if !torrent_map.is_empty() {
+            data.insert("torrent".to_string(), Value::Object(torrent_map));
+        }
+    }
+
+    if lower.contains("queue") {
+        data.insert(
+            "queue".to_string(),
+            json!({
+                "metrics": { "pending": 0, "processed": 0, "failed": 0, "retry": 0 },
+                "jobs": { "totalCount": 0, "items": [], "aggregations": { "status": [] } }
+            }),
+        );
+    }
+
+    if lower.contains("savedsearch") {
+        data.insert(
+            "savedSearch".to_string(),
+            json!({ "list": { "items": [] } }),
+        );
+    }
+
+    if lower.contains("delete") && lower.contains("torrent") && lower.contains("mutation") {
         let hashes = variables
             .get("infoHashes")
             .and_then(Value::as_array)
@@ -270,24 +331,30 @@ async fn graphql_post(State(state): State<AppState>, headers: HeaderMap, body: B
         for h in hashes {
             if let Some(hex) = h.as_str() {
                 if let Ok(id) = hex.parse::<crate::protocol::id::Id>() {
-                    let res = sqlx::query("DELETE FROM torrents WHERE info_hash = $1")
+                    if let Ok(res) = sqlx::query("DELETE FROM torrents WHERE info_hash = $1")
                         .bind(&id.0[..])
                         .execute(&state.pool)
-                        .await;
-                    if let Ok(res) = res {
+                        .await
+                    {
                         affected += res.rows_affected();
                     }
                 }
             }
         }
-        json!({ "torrent": { "delete": null, "_affected": affected } })
-    } else if lower.contains("version") {
-        json!({ "version": env!("CARGO_PKG_VERSION") })
-    } else {
-        json!({})
-    };
+        let mut torrent_map = data
+            .get("torrent")
+            .and_then(Value::as_object)
+            .cloned()
+            .unwrap_or_default();
+        torrent_map.insert("delete".to_string(), Value::Null);
+        torrent_map.insert(
+            "deleteBySearch".to_string(),
+            json!({ "affectedCount": affected }),
+        );
+        data.insert("torrent".to_string(), Value::Object(torrent_map));
+    }
 
-    Json(json!({ "data": data })).into_response()
+    Json(json!({ "data": Value::Object(data) })).into_response()
 }
 
 async fn graphql_search(pool: &PgPool, input: &Value) -> Result<Value, sqlx::Error> {
