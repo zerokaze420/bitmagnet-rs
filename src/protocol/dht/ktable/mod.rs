@@ -15,6 +15,7 @@ pub const MAX_SAMPLE_INTERVAL_SECS: u64 = 30 * 60;
 const MAX_NO_NEW_BACKOFF_SECS: u64 = MAX_SAMPLE_INTERVAL_SECS;
 const SAMPLE_CLAIM_LEASE: Duration = Duration::from_secs(15);
 const EVICT_MIN_SAMPLE_AGE: Duration = Duration::from_secs(60);
+const EVICT_STALE_SAMPLE_AGE: Duration = Duration::from_secs(10 * 60);
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct HashPeer {
@@ -542,11 +543,11 @@ impl KTable {
             .nodes
             .iter()
             .filter(|(_, node)| {
-                node.no_new_samples >= 1
-                    && now
-                        .duration_since(node.last_sampled_at)
-                        .map(|age| age >= EVICT_MIN_SAMPLE_AGE)
-                        .unwrap_or(false)
+                let age = now.duration_since(node.last_sampled_at).ok();
+                let unproductive = node.no_new_samples >= 1
+                    && age.map(|d| d >= EVICT_MIN_SAMPLE_AGE).unwrap_or(false);
+                let stale = age.map(|d| d >= EVICT_STALE_SAMPLE_AGE).unwrap_or(false);
+                unproductive || stale
             })
             .map(|(id, node)| (*id, node.no_new_samples, node.last_sampled_at))
             .collect();
@@ -872,6 +873,34 @@ mod tests {
         let inner = kt.read();
         assert!(inner.nodes.contains_key(&productive_id));
         assert!(!inner.nodes.contains_key(&stale_id));
+    }
+
+    #[test]
+    fn evicts_stale_productive_nodes_after_ttl() {
+        let kt = KTable::new(Id([0x07; 20]));
+        let now = SystemTime::now();
+        let id = Id([0x31; 20]);
+        kt.put_node(
+            id,
+            addr(8, 8, 10, 1),
+            &[
+                NodeOption::Responded,
+                NodeOption::Bep51Support(true),
+                NodeOption::SampleInfoHashesRes {
+                    discovered_num: 5,
+                    total_num: 10,
+                    next_sample_time: now + Duration::from_secs(300),
+                },
+            ],
+        );
+        {
+            let mut inner = kt.write();
+            if let Some(node) = inner.nodes.get_mut(&id) {
+                node.last_sampled_at = now - Duration::from_secs(11 * 60);
+            }
+        }
+        assert_eq!(kt.evict_unproductive_nodes(10), 1);
+        assert_eq!(kt.node_count(), 0);
     }
 
 }
