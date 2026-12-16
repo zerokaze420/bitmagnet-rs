@@ -12,6 +12,7 @@ use sqlx::{PgPool, Row};
 use std::path::PathBuf;
 use std::sync::Arc;
 use tokio_util::sync::CancellationToken;
+use tower_http::compression::CompressionLayer;
 
 mod webui_assets {
     include!(concat!(env!("OUT_DIR"), "/webui_assets.rs"));
@@ -78,6 +79,7 @@ pub fn build_router(state: AppState) -> Router {
             auth_middleware,
         ))
         .layer(middleware::from_fn(security_headers))
+        .layer(CompressionLayer::new())
         .with_state(state.clone());
     if state.base_path.is_empty() {
         core
@@ -1096,12 +1098,23 @@ async fn serve_webui_file(state: &AppState, path: &str) -> Response {
             .copied();
     }
     match selected {
-        Some((name, bytes)) => (
-            StatusCode::OK,
-            [(header::CONTENT_TYPE, content_type_for_path(name))],
-            bytes.to_vec(),
-        )
-            .into_response(),
+        Some((name, bytes)) => {
+            let mut response = (
+                StatusCode::OK,
+                [(header::CONTENT_TYPE, content_type_for_path(name))],
+                bytes.to_vec(),
+            )
+                .into_response();
+            let cache = if name.starts_with("assets/") {
+                "public, max-age=31536000, immutable"
+            } else {
+                "no-cache"
+            };
+            if let Ok(value) = HeaderValue::from_str(cache) {
+                response.headers_mut().insert(header::CACHE_CONTROL, value);
+            }
+            response
+        }
         None => (
             StatusCode::OK,
             [(header::CONTENT_TYPE, "text/html; charset=utf-8")],
@@ -1138,7 +1151,17 @@ fn session_from_headers(state: &AppState, headers: &HeaderMap) -> Option<AuthSes
     token.and_then(|t| oidc.verify_session(&t))
 }
 
-fn redirect_base(state: &AppState, headers: &HeaderMap) -> String {
+fn redirect_base(_state: &AppState, headers: &HeaderMap) -> String {
+    if let Ok(domain) = std::env::var("LAZYCAT_APP_DOMAIN") {
+        let domain = domain.trim();
+        if !domain.is_empty() {
+            let base_path = std::env::var("HTTP_BASE_PATH")
+                .ok()
+                .map(|v| normalize_base_path(&v))
+                .unwrap_or_default();
+            return format!("https://{}{}", domain.trim_end_matches('/'), base_path);
+        }
+    }
     let proto = headers
         .get("x-forwarded-proto")
         .and_then(|v| v.to_str().ok())
@@ -1148,7 +1171,11 @@ fn redirect_base(state: &AppState, headers: &HeaderMap) -> String {
         .or_else(|| headers.get(header::HOST))
         .and_then(|v| v.to_str().ok())
         .unwrap_or("localhost:3333");
-    format!("{}://{}{}", proto, host, state.base_path)
+    let base_path = std::env::var("HTTP_BASE_PATH")
+        .ok()
+        .map(|v| normalize_base_path(&v))
+        .unwrap_or_default();
+    format!("{}://{}{}", proto, host, base_path)
 }
 
 async fn auth_oidc_login(State(state): State<AppState>, headers: HeaderMap) -> Response {

@@ -5,21 +5,58 @@ import {
   Outlet,
   redirect,
 } from "@tanstack/react-router";
+import { lazy, Suspense, type ComponentType } from "react";
 import { AppLayout } from "@/components/layout/app-layout";
-import { AccountPage } from "@/features/auth/account-page";
-import { LoginPage } from "@/features/auth/login-page";
-import { DashboardHomePage } from "@/features/dashboard/dashboard-home-page";
 import { DashboardLayout } from "@/features/dashboard/dashboard-layout";
-import { FeedsDashboardPage } from "@/features/dashboard/feeds-dashboard-page";
-import { QueuesAdminPage } from "@/features/dashboard/queues-admin-page";
-import { QueuesJobsPage } from "@/features/dashboard/queues-jobs-page";
 import { QueuesLayout } from "@/features/dashboard/queues-layout";
-import { QueuesVisualizePage } from "@/features/dashboard/queues-visualize-page";
-import { TorrentsMetricsPage } from "@/features/dashboard/torrents-metrics-page";
 import { NotFoundPage } from "@/features/not-found/not-found-page";
-import { TorrentPermalinkPage } from "@/features/torrents/torrent-permalink-page";
-import { TorrentsSearchPage } from "@/features/torrents/torrents-search-page";
 import { getRouterBasepath } from "@/lib/env";
+
+function lazyPage(loader: () => Promise<{ default: ComponentType }>) {
+  const Component = lazy(loader);
+  return function LazyPage() {
+    return (
+      <Suspense
+        fallback={
+          <div className="p-6 text-sm text-muted-foreground">Loading...</div>
+        }
+      >
+        <Component />
+      </Suspense>
+    );
+  };
+}
+
+const AccountPage = lazyPage(() =>
+  import("@/features/auth/account-page").then((m) => ({ default: m.AccountPage })),
+);
+const LoginPage = lazyPage(() =>
+  import("@/features/auth/login-page").then((m) => ({ default: m.LoginPage })),
+);
+const DashboardHomePage = lazyPage(() =>
+  import("@/features/dashboard/dashboard-home-page").then((m) => ({ default: m.DashboardHomePage })),
+);
+const FeedsDashboardPage = lazyPage(() =>
+  import("@/features/dashboard/feeds-dashboard-page").then((m) => ({ default: m.FeedsDashboardPage })),
+);
+const QueuesAdminPage = lazyPage(() =>
+  import("@/features/dashboard/queues-admin-page").then((m) => ({ default: m.QueuesAdminPage })),
+);
+const QueuesJobsPage = lazyPage(() =>
+  import("@/features/dashboard/queues-jobs-page").then((m) => ({ default: m.QueuesJobsPage })),
+);
+const QueuesVisualizePage = lazyPage(() =>
+  import("@/features/dashboard/queues-visualize-page").then((m) => ({ default: m.QueuesVisualizePage })),
+);
+const TorrentsMetricsPage = lazyPage(() =>
+  import("@/features/dashboard/torrents-metrics-page").then((m) => ({ default: m.TorrentsMetricsPage })),
+);
+const TorrentPermalinkPage = lazyPage(() =>
+  import("@/features/torrents/torrent-permalink-page").then((m) => ({ default: m.TorrentPermalinkPage })),
+);
+const TorrentsSearchPage = lazyPage(() =>
+  import("@/features/torrents/torrents-search-page").then((m) => ({ default: m.TorrentsSearchPage })),
+);
 
 const rootRoute = createRootRoute({
   component: () => (

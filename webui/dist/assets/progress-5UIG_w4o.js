@@ -1,0 +1,1 @@
+import{j as s}from"./tanstack-CyRravYT.js";import{m as e}from"./index-DT32LjUl.js";function n({loading:r,className:a}){return s.jsx("div",{className:e("h-0.5 w-full overflow-hidden bg-transparent",a),role:"progressbar","aria-busy":r,children:r?s.jsx("div",{className:"h-full w-1/3 animate-pulse bg-primary transition-all"}):null})}export{n as P};
