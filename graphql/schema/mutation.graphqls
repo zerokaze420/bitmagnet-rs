@@ -1,0 +1,68 @@
+type Mutation {
+  torrent: TorrentMutation!
+  queue: QueueMutation!
+  savedSearch: SavedSearchMutation!
+  rssFeed: RssFeedMutation!
+  prowlarr: ProwlarrMutation!
+  bittorrent: BittorrentMutation!
+  auth: AuthMutation!
+}
+
+type TorrentBulkActionResult {
+  affectedCount: Int!
+}
+
+type TorrentPeersRefreshItem {
+  infoHash: Hash20!
+  seeders: Int
+  leechers: Int
+  peersUpdatedAt: DateTime
+  error: String
+}
+
+type TorrentPeersRefreshResult {
+  items: [TorrentPeersRefreshItem!]!
+}
+
+type TorrentMutation {
+  delete(infoHashes: [Hash20!]!): Void
+  deleteBySearch(
+    search: TorrentContentSearchQueryInput!
+  ): TorrentBulkActionResult!
+  putTags(infoHashes: [Hash20!]!, tagNames: [String!]!): Void
+  putTagsBySearch(
+    search: TorrentContentSearchQueryInput!
+    tagNames: [String!]!
+  ): TorrentBulkActionResult!
+  setTags(infoHashes: [Hash20!]!, tagNames: [String!]!): Void
+  setTagsBySearch(
+    search: TorrentContentSearchQueryInput!
+    tagNames: [String!]!
+  ): TorrentBulkActionResult!
+  deleteTags(infoHashes: [Hash20!], tagNames: [String!]): Void
+  deleteTagsBySearch(
+    search: TorrentContentSearchQueryInput!
+    tagNames: [String!]!
+  ): TorrentBulkActionResult!
+  reprocess(input: TorrentReprocessInput!): Void
+  reprocessBySearch(
+    input: TorrentReprocessBySearchInput!
+  ): TorrentBulkActionResult!
+  refreshPeers(infoHashes: [Hash20!]!): TorrentPeersRefreshResult!
+}
+
+input TorrentReprocessInput {
+  infoHashes: [Hash20!]!
+  classifierRematch: Boolean
+  classifierWorkflow: String
+  apisDisabled: Boolean
+  localSearchDisabled: Boolean
+}
+
+input TorrentReprocessBySearchInput {
+  search: TorrentContentSearchQueryInput!
+  classifierRematch: Boolean
+  classifierWorkflow: String
+  apisDisabled: Boolean
+  localSearchDisabled: Boolean
+}

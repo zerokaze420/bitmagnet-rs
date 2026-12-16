@@ -1,0 +1,609 @@
+pub mod btree;
+
+use crate::protocol::id::Id;
+use std::collections::{HashMap, HashSet};
+use std::net::{IpAddr, SocketAddr};
+use std::sync::{Mutex, MutexGuard};
+use std::time::{Duration, SystemTime};
+
+const NODES_K: usize = 80;
+const HASHES_K: usize = 80;
+const MAX_PEERS_PER_HASH: usize = 100;
+const HASH_TTL: Duration = Duration::from_secs(30 * 60);
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HashPeer {
+    pub addr: SocketAddr,
+}
+
+impl HashPeer {
+    pub fn new(addr: SocketAddr) -> Self {
+        Self { addr }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct NodeSnapshot {
+    pub id: Id,
+    pub addr: SocketAddr,
+    pub last_responded_at: SystemTime,
+    pub dropped: bool,
+    pub bep51_support: ProtocolSupport,
+    pub next_sample_at: SystemTime,
+}
+
+impl NodeSnapshot {
+    pub fn is_sample_info_hashes_candidate(&self, now: SystemTime) -> bool {
+        self.bep51_support != ProtocolSupport::No
+            && self.next_sample_at <= now
+            && now
+                .duration_since(self.last_responded_at)
+                .map(|d| d >= Duration::from_secs(5))
+                .unwrap_or(false)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ProtocolSupport {
+    Unknown,
+    Yes,
+    No,
+}
+
+#[derive(Clone, Debug)]
+pub enum NodeOption {
+    Responded,
+    Bep51Support(bool),
+    SampleInfoHashesRes {
+        discovered_num: usize,
+        total_num: usize,
+        next_sample_time: SystemTime,
+    },
+}
+
+#[derive(Clone, Debug)]
+struct Node {
+    id: Id,
+    addr: SocketAddr,
+    last_responded_at: SystemTime,
+    drop_reason: Option<String>,
+    bep51_support: ProtocolSupport,
+    sampled_num: usize,
+    last_discovered_num: usize,
+    total_num: usize,
+    next_sample_at: SystemTime,
+}
+
+impl Node {
+    fn new(id: Id, addr: SocketAddr) -> Self {
+        Self {
+            id,
+            addr,
+            last_responded_at: UNKNOWN_TIME,
+            drop_reason: None,
+            bep51_support: ProtocolSupport::Unknown,
+            sampled_num: 0,
+            last_discovered_num: 0,
+            total_num: 0,
+            next_sample_at: UNKNOWN_TIME,
+        }
+    }
+
+    fn apply(&mut self, option: NodeOption) {
+        match option {
+            NodeOption::Responded => self.last_responded_at = SystemTime::now(),
+            NodeOption::Bep51Support(supported) => {
+                self.bep51_support = if supported {
+                    ProtocolSupport::Yes
+                } else {
+                    ProtocolSupport::No
+                };
+            }
+            NodeOption::SampleInfoHashesRes {
+                discovered_num,
+                total_num,
+                mut next_sample_time,
+            } => {
+                self.sampled_num += discovered_num;
+                self.last_discovered_num = discovered_num;
+                self.total_num += total_num;
+                if discovered_num == 0 {
+                    let now = SystemTime::now();
+                    if next_sample_time < now {
+                        next_sample_time = now;
+                    }
+                    next_sample_time += Duration::from_secs(5 * 60);
+                }
+                self.next_sample_at = next_sample_time;
+            }
+        }
+    }
+
+    fn snapshot(&self) -> NodeSnapshot {
+        NodeSnapshot {
+            id: self.id,
+            addr: self.addr,
+            last_responded_at: self.last_responded_at,
+            dropped: self.drop_reason.is_some(),
+            bep51_support: self.bep51_support,
+            next_sample_at: self.next_sample_at,
+        }
+    }
+}
+
+#[allow(non_upper_case_globals)]
+const UNKNOWN_TIME: SystemTime = std::time::UNIX_EPOCH;
+
+#[derive(Clone, Debug, Default)]
+struct AddrInfo {
+    peer_id: Option<Id>,
+    hashes: HashSet<Id>,
+}
+
+impl AddrInfo {
+    fn is_empty(&self) -> bool {
+        self.peer_id.map(|id| id.is_zero()).unwrap_or(true) && self.hashes.is_empty()
+    }
+}
+
+#[derive(Clone, Debug)]
+struct HashEntry {
+    id: Id,
+    peers: HashMap<IpAddr, (HashPeer, SystemTime)>,
+    updated_at: SystemTime,
+    dropped: bool,
+}
+
+impl HashEntry {
+    fn new(id: Id, peers: &[HashPeer]) -> Self {
+        let now = SystemTime::now();
+        let mut entry = Self {
+            id,
+            peers: HashMap::new(),
+            updated_at: now,
+            dropped: false,
+        };
+        entry.update(peers);
+        entry
+    }
+
+    fn update(&mut self, peers: &[HashPeer]) {
+        let now = SystemTime::now();
+        self.updated_at = now;
+        for peer in peers {
+            let key = canonical_ip(peer.addr.ip());
+            if !self.peers.contains_key(&key) && self.peers.len() >= MAX_PEERS_PER_HASH {
+                if let Some(oldest_key) = self
+                    .peers
+                    .iter()
+                    .min_by_key(|(_, (_, added))| *added)
+                    .map(|(k, _)| *k)
+                {
+                    self.peers.remove(&oldest_key);
+                }
+            }
+            self.peers.insert(key, (peer.clone(), now));
+        }
+    }
+
+    fn peers(&self) -> Vec<HashPeer> {
+        self.peers.values().map(|(p, _)| p.clone()).collect()
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct GetHashOrClosestNodesResult {
+    pub hash: Option<HashSnapshot>,
+    pub closest_nodes: Vec<NodeSnapshot>,
+    pub found: bool,
+}
+
+#[derive(Clone, Debug)]
+pub struct HashSnapshot {
+    pub id: Id,
+    pub peers: Vec<HashPeer>,
+    pub dropped: bool,
+}
+
+#[derive(Clone, Debug)]
+pub struct SampleHashesAndNodesResult {
+    pub hashes: Vec<HashSnapshot>,
+    pub nodes: Vec<NodeSnapshot>,
+    pub total_hashes: usize,
+}
+
+pub struct KTable {
+    inner: Mutex<Inner>,
+}
+
+struct Inner {
+    origin: Id,
+    nodes: HashMap<Id, Node>,
+    hashes: HashMap<Id, HashEntry>,
+    nodes_btree: btree::Btree,
+    hashes_btree: btree::Btree,
+    reverse: HashMap<IpAddr, AddrInfo>,
+}
+
+pub fn canonical_ip(ip: IpAddr) -> IpAddr {
+    match ip {
+        IpAddr::V4(v4) => IpAddr::V4(v4),
+        IpAddr::V6(v6) => v6
+            .to_ipv4_mapped()
+            .map(IpAddr::V4)
+            .unwrap_or(IpAddr::V6(v6)),
+    }
+}
+
+impl KTable {
+    pub fn new(origin: Id) -> Self {
+        Self {
+            inner: Mutex::new(Inner {
+                origin,
+                nodes: HashMap::new(),
+                hashes: HashMap::new(),
+                nodes_btree: btree::Btree::new(origin.0, NODES_K, true),
+                hashes_btree: btree::Btree::new(origin.0, HASHES_K, true),
+                reverse: HashMap::new(),
+            }),
+        }
+    }
+
+    pub fn origin(&self) -> Id {
+        self.lock().origin
+    }
+
+    fn lock(&self) -> MutexGuard<'_, Inner> {
+        self.inner.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    pub fn put_node(&self, id: Id, addr: SocketAddr, options: &[NodeOption]) -> btree::PutResult {
+        let addr = SocketAddr::new(canonical_ip(addr.ip()), addr.port());
+        let mut inner = self.lock();
+        let result = inner.nodes_btree.put(id.0);
+        match result {
+            btree::PutResult::Accepted => {
+                let mut node = Node::new(id, addr);
+                for opt in options {
+                    node.apply(opt.clone());
+                }
+                inner.register_peer_id(canonical_ip(addr.ip()), id);
+                inner.nodes.insert(id, node);
+            }
+            btree::PutResult::AlreadyExists => {
+                let old_ip = inner.nodes.get(&id).map(|n| canonical_ip(n.addr.ip()));
+                if let Some(node) = inner.nodes.get_mut(&id) {
+                    node.addr = addr;
+                    for opt in options {
+                        node.apply(opt.clone());
+                    }
+                }
+                let new_ip = canonical_ip(addr.ip());
+                if old_ip != Some(new_ip) {
+                    if let Some(old_ip) = old_ip {
+                        inner.unregister_peer_addr(old_ip);
+                    }
+                }
+                inner.register_peer_id(new_ip, id);
+            }
+            btree::PutResult::Rejected => {}
+        }
+        result
+    }
+
+    pub fn drop_node(&self, id: Id) -> bool {
+        let mut inner = self.lock();
+        let Some(node) = inner.nodes.remove(&id) else {
+            return false;
+        };
+        inner.unregister_peer_addr(canonical_ip(node.addr.ip()));
+        inner.nodes_btree.drop(id.0)
+    }
+
+    pub fn drop_addr(&self, addr: IpAddr) -> bool {
+        let inner = self.lock();
+        let key = canonical_ip(addr);
+        let Some(info) = inner.reverse.get(&key) else {
+            return false;
+        };
+        let Some(peer_id) = info.peer_id.filter(|id| !id.is_zero()) else {
+            return false;
+        };
+        drop(inner);
+        self.drop_node(peer_id)
+    }
+
+    pub fn put_hash(&self, id: Id, peers: &[HashPeer]) -> btree::PutResult {
+        let mut inner = self.lock();
+        let result = inner.hashes_btree.put(id.0);
+        match result {
+            btree::PutResult::Accepted => {
+                let entry = HashEntry::new(id, peers);
+                let addrs: Vec<IpAddr> = entry.peers.iter().map(|(ip, _)| *ip).collect();
+                inner.hashes.insert(id, entry);
+                for ip in addrs {
+                    inner.register_hash_addr(ip, id);
+                }
+            }
+            btree::PutResult::AlreadyExists => {
+                let addrs: Vec<IpAddr> = if let Some(entry) = inner.hashes.get_mut(&id) {
+                    entry.update(peers);
+                    entry.peers.iter().map(|(ip, _)| *ip).collect()
+                } else {
+                    Vec::new()
+                };
+                for ip in addrs {
+                    inner.register_hash_addr(ip, id);
+                }
+            }
+            btree::PutResult::Rejected => {}
+        }
+        if inner.hashes.len() >= HASHES_K {
+            inner.prune_expired_hashes(SystemTime::now(), 8);
+        }
+        result
+    }
+
+    pub fn get_closest_nodes(&self, id: Id) -> Vec<NodeSnapshot> {
+        let inner = self.lock();
+        let closest = inner.nodes_btree.closest(&id.0, 8);
+        closest
+            .into_iter()
+            .filter_map(|node_id| {
+                Id::from_byte_slice(&node_id)
+                    .ok()
+                    .and_then(|id| inner.nodes.get(&id))
+                    .map(Node::snapshot)
+            })
+            .collect()
+    }
+
+    pub fn get_oldest_nodes(&self, cutoff: SystemTime, n: usize) -> Vec<NodeSnapshot> {
+        let inner = self.lock();
+        let mut peers: Vec<NodeSnapshot> = inner
+            .nodes
+            .values()
+            .filter(|node| node.last_responded_at < cutoff)
+            .map(Node::snapshot)
+            .collect();
+        peers.sort_by_key(|n| n.last_responded_at);
+        if n > 0 && peers.len() > n {
+            peers.truncate(n);
+        }
+        peers
+    }
+
+    pub fn get_nodes_for_sample_info_hashes(&self, n: usize) -> Vec<NodeSnapshot> {
+        let inner = self.lock();
+        let now = SystemTime::now();
+        inner
+            .nodes
+            .values()
+            .filter(|node| node.snapshot().is_sample_info_hashes_candidate(now))
+            .take(n)
+            .map(Node::snapshot)
+            .collect()
+    }
+
+    pub fn filter_known_addrs(&self, addrs: &[IpAddr]) -> Vec<IpAddr> {
+        let inner = self.lock();
+        addrs
+            .iter()
+            .copied()
+            .filter(|addr| !inner.reverse.contains_key(&canonical_ip(*addr)))
+            .collect()
+    }
+
+    pub fn get_hash_or_closest_nodes(&self, id: Id) -> GetHashOrClosestNodesResult {
+        let inner = self.lock();
+        if let Some(hash) = inner.hashes.get(&id) {
+            return GetHashOrClosestNodesResult {
+                hash: Some(HashSnapshot {
+                    id: hash.id,
+                    peers: hash.peers(),
+                    dropped: hash.dropped,
+                }),
+                closest_nodes: Vec::new(),
+                found: true,
+            };
+        }
+        let closest = inner.nodes_btree.closest(&id.0, 8);
+        let closest_nodes = closest
+            .into_iter()
+            .filter_map(|node_id| {
+                Id::from_byte_slice(&node_id)
+                    .ok()
+                    .and_then(|id| inner.nodes.get(&id))
+                    .map(Node::snapshot)
+            })
+            .collect();
+        GetHashOrClosestNodesResult {
+            hash: None,
+            closest_nodes,
+            found: false,
+        }
+    }
+
+    pub fn sample_hashes_and_nodes(&self) -> SampleHashesAndNodesResult {
+        let inner = self.lock();
+        let n_hashes = 20usize;
+        let hashes: Vec<HashSnapshot> = inner
+            .hashes
+            .values()
+            .take(n_hashes)
+            .map(|h| HashSnapshot {
+                id: h.id,
+                peers: h.peers(),
+                dropped: h.dropped,
+            })
+            .collect();
+        let n_nodes = 20 + (n_hashes - hashes.len());
+        let nodes: Vec<NodeSnapshot> = inner
+            .nodes
+            .values()
+            .take(n_nodes)
+            .map(Node::snapshot)
+            .collect();
+        SampleHashesAndNodesResult {
+            hashes,
+            nodes,
+            total_hashes: inner.hashes.len(),
+        }
+    }
+}
+
+impl Inner {
+    fn register_peer_id(&mut self, ip: IpAddr, id: Id) {
+        let info = self.reverse.entry(canonical_ip(ip)).or_default();
+        info.peer_id = Some(id);
+    }
+
+    fn unregister_peer_addr(&mut self, ip: IpAddr) {
+        if let Some(info) = self.reverse.get_mut(&ip) {
+            info.peer_id = None;
+            if info.is_empty() {
+                self.reverse.remove(&ip);
+            }
+        }
+    }
+
+    fn register_hash_addr(&mut self, ip: IpAddr, hash: Id) {
+        let info = self.reverse.entry(canonical_ip(ip)).or_default();
+        info.hashes.insert(hash);
+    }
+
+    fn prune_expired_hashes(&mut self, now: SystemTime, max_to_drop: usize) {
+        if self.hashes.is_empty() || max_to_drop == 0 {
+            return;
+        }
+        let cutoff = now.checked_sub(HASH_TTL).unwrap_or(UNKNOWN_TIME);
+        let expired: Vec<Id> = self
+            .hashes
+            .iter()
+            .filter(|(_, h)| h.updated_at < cutoff)
+            .take(max_to_drop)
+            .map(|(id, _)| *id)
+            .collect();
+        for id in expired {
+            if let Some(hash) = self.hashes.remove(&id) {
+                for peer in hash.peers() {
+                    let ip = canonical_ip(peer.addr.ip());
+                    if let Some(info) = self.reverse.get_mut(&ip) {
+                        info.hashes.remove(&id);
+                        if info.is_empty() {
+                            self.reverse.remove(&ip);
+                        }
+                    }
+                }
+                self.hashes_btree.drop(id.0);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::{Ipv4Addr, SocketAddrV4};
+    use std::sync::Arc;
+
+    fn addr(a: u8, b: u8, c: u8, d: u8) -> SocketAddr {
+        SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::new(a, b, c, d), 6881))
+    }
+
+    #[test]
+    fn put_hash_caps_peers_and_cleans_reverse_map() {
+        let kt = KTable::new(Id([0x01; 20]));
+        let hash_id = Id([0xAA; 20]);
+        let mut peers = Vec::new();
+        for i in 0..(MAX_PEERS_PER_HASH + 25) {
+            let ip = Ipv4Addr::new(203, 0, (i / 250) as u8, (i % 250 + 1) as u8);
+            peers.push(HashPeer::new(SocketAddr::V4(SocketAddrV4::new(ip, 6881))));
+        }
+        kt.put_hash(hash_id, &peers);
+        let got = kt.get_hash_or_closest_nodes(hash_id);
+        assert!(got.found);
+        let hash = got.hash.unwrap();
+        assert_eq!(hash.peers.len(), MAX_PEERS_PER_HASH);
+        assert_eq!(kt.lock().reverse.len(), MAX_PEERS_PER_HASH);
+
+        let shared = addr(203, 0, 0, 10);
+        let node_id = Id([0x22; 20]);
+        kt.put_node(node_id, shared, &[]);
+        assert!(kt
+            .filter_known_addrs(&[canonical_ip(shared.ip())])
+            .is_empty());
+        assert!(kt.drop_node(node_id));
+
+        {
+            let mut inner = kt.lock();
+            let cutoff = SystemTime::now() - Duration::from_secs(3600 * 2);
+            if let Some(h) = inner.hashes.get_mut(&hash_id) {
+                h.updated_at = cutoff;
+            }
+            inner.prune_expired_hashes(SystemTime::now(), 10);
+        }
+        assert_eq!(kt.lock().reverse.len(), 0);
+    }
+
+    #[test]
+    fn concurrent_reads_and_writes_are_safe() {
+        let kt = Arc::new(KTable::new(Id([0x01; 20])));
+        let hash_id = Id([0xAB; 20]);
+        kt.put_hash(hash_id, &[HashPeer::new(addr(198, 51, 100, 1))]);
+        let mut handles = Vec::new();
+        for worker in 0..4u8 {
+            let kt = Arc::clone(&kt);
+            handles.push(std::thread::spawn(move || {
+                for i in 0..100u8 {
+                    kt.put_hash(
+                        hash_id,
+                        &[HashPeer::new(addr(198, 51, worker, i.wrapping_add(1)))],
+                    );
+                }
+            }));
+        }
+        for _ in 0..4 {
+            let kt = Arc::clone(&kt);
+            handles.push(std::thread::spawn(move || {
+                for _ in 0..100 {
+                    let res = kt.get_hash_or_closest_nodes(hash_id);
+                    if res.found {
+                        assert!(!res.hash.unwrap().peers.is_empty());
+                    }
+                }
+            }));
+        }
+        for h in handles {
+            h.join().unwrap();
+        }
+    }
+
+    #[test]
+    fn bep51_candidate_respects_support_and_backoff() {
+        let kt = KTable::new(Id([0x02; 20]));
+        let id = Id([0x03; 20]);
+        let now = SystemTime::now();
+        kt.put_node(
+            id,
+            addr(192, 0, 2, 1),
+            &[
+                NodeOption::Responded,
+                NodeOption::Bep51Support(true),
+                NodeOption::SampleInfoHashesRes {
+                    discovered_num: 0,
+                    total_num: 10,
+                    next_sample_time: now + Duration::from_secs(60),
+                },
+            ],
+        );
+        assert!(kt.get_nodes_for_sample_info_hashes(10).is_empty());
+        let id2 = Id([0x04; 20]);
+        kt.put_node(
+            id2,
+            addr(192, 0, 2, 2),
+            &[NodeOption::Responded, NodeOption::Bep51Support(false)],
+        );
+        assert!(kt.get_nodes_for_sample_info_hashes(10).is_empty());
+    }
+}

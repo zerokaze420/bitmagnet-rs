@@ -1,0 +1,976 @@
+use axum::body::Bytes;
+use axum::extract::{Path, RawQuery, State};
+use axum::http::{header, HeaderValue, StatusCode};
+use axum::middleware::{self, Next};
+use axum::response::{IntoResponse, Redirect, Response};
+use axum::routing::{get, post};
+use axum::{Json, Router};
+use chrono::{DateTime, Utc};
+use serde_json::{json, Value};
+use sqlx::{PgPool, Row};
+use std::path::PathBuf;
+use tokio_util::sync::CancellationToken;
+
+mod webui_assets {
+    include!(concat!(env!("OUT_DIR"), "/webui_assets.rs"));
+}
+
+#[derive(Clone, Debug)]
+pub struct HttpConfig {
+    pub local_address: String,
+    pub base_path: String,
+    pub webui_dir: Option<PathBuf>,
+}
+
+impl Default for HttpConfig {
+    fn default() -> Self {
+        Self {
+            local_address: ":3333".to_string(),
+            base_path: String::new(),
+            webui_dir: None,
+        }
+    }
+}
+
+impl HttpConfig {
+    pub fn normalized_base_path(&self) -> String {
+        normalize_base_path(&self.base_path)
+    }
+}
+
+pub fn normalize_base_path(raw: &str) -> String {
+    let trimmed = raw.trim().trim_matches('/');
+    if trimmed.is_empty() {
+        String::new()
+    } else {
+        format!("/{trimmed}")
+    }
+}
+
+#[derive(Clone)]
+pub struct AppState {
+    pub pool: PgPool,
+    pub base_path: String,
+    pub webui_dir: Option<PathBuf>,
+}
+
+pub fn build_router(state: AppState) -> Router {
+    let core = Router::new()
+        .route("/", get(root_redirect))
+        .route("/status", get(status))
+        .route("/metrics", get(metrics))
+        .route("/graphql", get(graphql_get).post(graphql_post))
+        .route("/torznab/api", get(torznab_api))
+        .route("/torznab/{profile}/api", get(torznab_api_profile))
+        .route("/import", post(import))
+        .route("/webui", get(webui_redirect))
+        .route("/webui/", get(webui_index))
+        .route("/webui/{*path}", get(webui_file))
+        .layer(middleware::from_fn(security_headers))
+        .with_state(state.clone());
+    if state.base_path.is_empty() {
+        core
+    } else {
+        Router::new()
+            .merge(core.clone())
+            .nest(&state.base_path, core)
+    }
+}
+
+async fn security_headers(req: axum::extract::Request, next: Next) -> Response {
+    let mut response = next.run(req).await;
+    let headers = response.headers_mut();
+    headers.insert(
+        "x-content-type-options",
+        HeaderValue::from_static("nosniff"),
+    );
+    headers.insert("x-frame-options", HeaderValue::from_static("SAMEORIGIN"));
+    headers.insert(
+        "referrer-policy",
+        HeaderValue::from_static("strict-origin-when-cross-origin"),
+    );
+    headers.insert(
+        "permissions-policy",
+        HeaderValue::from_static("geolocation=(), microphone=(), camera=()"),
+    );
+    response
+}
+
+async fn root_redirect(State(state): State<AppState>) -> Redirect {
+    Redirect::to(&format!("{}/webui/", state.base_path))
+}
+
+async fn webui_redirect(State(state): State<AppState>) -> Redirect {
+    Redirect::to(&format!("{}/webui/", state.base_path))
+}
+
+async fn status(State(state): State<AppState>) -> Json<Value> {
+    let db_ok = sqlx::query_scalar::<_, i32>("SELECT 1")
+        .fetch_one(&state.pool)
+        .await
+        .is_ok();
+    let torrents: i64 = sqlx::query_scalar("SELECT count(*) FROM torrents")
+        .fetch_one(&state.pool)
+        .await
+        .unwrap_or(0);
+    let contents: i64 = sqlx::query_scalar("SELECT count(*) FROM torrent_contents")
+        .fetch_one(&state.pool)
+        .await
+        .unwrap_or(0);
+    Json(json!({
+        "version": env!("CARGO_PKG_VERSION"),
+        "status": if db_ok { "ok" } else { "degraded" },
+        "health": { "status": if db_ok { "up" } else { "down" } },
+        "torrents": torrents,
+        "torrentContents": contents,
+    }))
+}
+
+async fn metrics(State(state): State<AppState>) -> String {
+    let torrents: i64 = sqlx::query_scalar("SELECT count(*) FROM torrents")
+        .fetch_one(&state.pool)
+        .await
+        .unwrap_or(0);
+    let contents: i64 = sqlx::query_scalar("SELECT count(*) FROM torrent_contents")
+        .fetch_one(&state.pool)
+        .await
+        .unwrap_or(0);
+    let files: i64 = sqlx::query_scalar("SELECT count(*) FROM torrent_files")
+        .fetch_one(&state.pool)
+        .await
+        .unwrap_or(0);
+    format!(
+        "# HELP bitmagnet_torrents_total Total torrents indexed\n# TYPE bitmagnet_torrents_total gauge\nbitmagnet_torrents_total {torrents}\nbitmagnet_torrent_contents_total {contents}\nbitmagnet_torrent_files_total {files}\n"
+    )
+}
+
+async fn graphql_get() -> impl IntoResponse {
+    (
+        StatusCode::OK,
+        [(header::CONTENT_TYPE, "text/html; charset=utf-8")],
+        "<!doctype html><html><body><h1>bitmagnet GraphQL</h1><p>POST GraphQL queries to this endpoint.</p></body></html>",
+    )
+}
+
+async fn graphql_post(State(state): State<AppState>, body: Bytes) -> Response {
+    let payload: Value = match serde_json::from_slice(&body) {
+        Ok(v) => v,
+        Err(err) => {
+            return Json(json!({ "errors": [{ "message": err.to_string() }] })).into_response();
+        }
+    };
+    let query = payload
+        .get("query")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    let variables = payload
+        .get("variables")
+        .cloned()
+        .unwrap_or_else(|| json!({}));
+    let lower = query.to_ascii_lowercase();
+
+    let data = if lower.contains("torrentcontent")
+        && (lower.contains("search") || lower.contains("query"))
+    {
+        let input = variables
+            .get("input")
+            .or_else(|| variables.get("search"))
+            .cloned()
+            .unwrap_or_else(|| json!({}));
+        let result = graphql_search(&state.pool, &input).await;
+        match result {
+            Ok(v) => json!({ "torrentContent": { "search": v } }),
+            Err(err) => {
+                return Json(json!({ "errors": [{ "message": err.to_string() }] })).into_response();
+            }
+        }
+    } else if lower.contains("listsources") {
+        let sources: Vec<(String, String)> =
+            sqlx::query_as("SELECT key, name FROM torrent_sources ORDER BY key")
+                .fetch_all(&state.pool)
+                .await
+                .unwrap_or_default();
+        let list: Vec<Value> = sources
+            .into_iter()
+            .map(|(key, name)| json!({ "key": key, "name": name }))
+            .collect();
+        json!({ "torrent": { "listSources": { "sources": list } } })
+    } else if lower.contains("workers") {
+        json!({ "workers": { "listAll": { "workers": [
+            { "key": "dht_crawler", "started": true },
+            { "key": "http_server", "started": true }
+        ] } } })
+    } else if lower.contains("health") {
+        let ok = sqlx::query_scalar::<_, i32>("SELECT 1")
+            .fetch_one(&state.pool)
+            .await
+            .is_ok();
+        json!({ "health": {
+            "status": if ok { "up" } else { "down" },
+            "checks": [{ "key": "postgres", "status": if ok { "up" } else { "down" }, "timestamp": Utc::now().to_rfc3339(), "error": null }]
+        } })
+    } else if lower.contains("queue") {
+        json!({ "queue": {
+            "metrics": { "pending": 0, "processed": 0, "failed": 0, "retry": 0 },
+            "jobs": { "totalCount": 0, "items": [] }
+        } })
+    } else if lower.contains("savedsearch") {
+        json!({ "savedSearch": { "list": { "items": [] } } })
+    } else if lower.contains("auth") {
+        json!({ "auth": { "status": { "enabled": false, "authenticated": true, "user": null } } })
+    } else if lower.contains("delete") && lower.contains("torrent") {
+        let hashes = variables
+            .get("infoHashes")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        let mut affected = 0u64;
+        for h in hashes {
+            if let Some(hex) = h.as_str() {
+                if let Ok(id) = hex.parse::<crate::protocol::id::Id>() {
+                    let res = sqlx::query("DELETE FROM torrents WHERE info_hash = $1")
+                        .bind(&id.0[..])
+                        .execute(&state.pool)
+                        .await;
+                    if let Ok(res) = res {
+                        affected += res.rows_affected();
+                    }
+                }
+            }
+        }
+        json!({ "torrent": { "delete": null, "_affected": affected } })
+    } else if lower.contains("version") {
+        json!({ "version": env!("CARGO_PKG_VERSION") })
+    } else {
+        json!({})
+    };
+
+    Json(json!({ "data": data })).into_response()
+}
+
+async fn graphql_search(pool: &PgPool, input: &Value) -> Result<Value, sqlx::Error> {
+    let query_string = input
+        .get("queryString")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_string();
+    let limit = input
+        .get("limit")
+        .and_then(Value::as_i64)
+        .unwrap_or(100)
+        .clamp(1, 500);
+    let offset = input
+        .get("offset")
+        .and_then(Value::as_i64)
+        .or_else(|| {
+            let page = input.get("page").and_then(Value::as_i64).unwrap_or(0);
+            (page > 0).then_some(page * limit)
+        })
+        .unwrap_or(0)
+        .max(0);
+    let mut where_sql = String::from("TRUE");
+    let mut bind_query: Option<String> = None;
+    if !query_string.trim().is_empty() {
+        where_sql.push_str(
+            " AND (t.name ILIKE '%' || $1 || '%' OR tc.tsv @@ plainto_tsquery('simple', $1))",
+        );
+        bind_query = Some(query_string.clone());
+    }
+    let count_sql = format!(
+        "SELECT count(*) FROM torrent_contents tc JOIN torrents t ON t.info_hash = tc.info_hash WHERE {where_sql}"
+    );
+    let mut count_q = sqlx::query_scalar::<_, i64>(&count_sql);
+    if let Some(q) = &bind_query {
+        count_q = count_q.bind(q);
+    }
+    let total_count = count_q.fetch_one(pool).await.unwrap_or(0);
+    let sql = format!(
+        "SELECT t.info_hash, t.name, t.size, t.files_status, t.files_count, t.created_at, t.updated_at,
+                tc.content_type, tc.video_resolution, tc.video_source, tc.video_codec,
+                tc.video_3d, tc.video_modifier, tc.release_group, tc.seeders, tc.leechers,
+                tc.published_at, tc.episodes
+         FROM torrent_contents tc JOIN torrents t ON t.info_hash = tc.info_hash
+         WHERE {where_sql}
+         ORDER BY tc.published_at DESC, t.info_hash DESC
+         LIMIT ${np} OFFSET ${nn}",
+        np = if bind_query.is_some() { 2 } else { 1 },
+        nn = if bind_query.is_some() { 3 } else { 2 }
+    );
+    let mut rows_q = sqlx::query(&sql);
+    if let Some(q) = &bind_query {
+        rows_q = rows_q.bind(q);
+    }
+    rows_q = rows_q.bind(limit).bind(offset);
+    let rows = rows_q.fetch_all(pool).await?;
+    let mut items = Vec::new();
+    for row in rows {
+        let info_hash: Vec<u8> = row.try_get("info_hash")?;
+        let info_hash = hex::encode(info_hash);
+        let name: String = row.try_get("name")?;
+        let size: i64 = row.try_get("size")?;
+        let files_status: String = row.try_get("files_status")?;
+        let files_count: Option<i32> = row.try_get("files_count").ok().flatten();
+        let created_at: DateTime<Utc> = row.try_get("created_at")?;
+        let updated_at: DateTime<Utc> = row.try_get("updated_at")?;
+        let content_type: Option<String> = row.try_get("content_type").ok().flatten();
+        let resolution: Option<String> = row.try_get("video_resolution").ok().flatten();
+        let source: Option<String> = row.try_get("video_source").ok().flatten();
+        let codec: Option<String> = row.try_get("video_codec").ok().flatten();
+        let video_3d: Option<String> = row.try_get("video_3d").ok().flatten();
+        let modifier: Option<String> = row.try_get("video_modifier").ok().flatten();
+        let release_group: Option<String> = row.try_get("release_group").ok().flatten();
+        let seeders: Option<i32> = row.try_get("seeders").ok().flatten();
+        let leechers: Option<i32> = row.try_get("leechers").ok().flatten();
+        let published_at: DateTime<Utc> = row.try_get("published_at")?;
+        let magnet = format!(
+            "magnet:?xt=urn:btih:{}&dn={}",
+            info_hash,
+            urlencoding(&name)
+        );
+        items.push(json!({
+            "id": format!("{}:{}:?:?", info_hash, content_type.clone().unwrap_or_else(|| "?".to_string())),
+            "infoHash": info_hash,
+            "contentType": content_type,
+            "contentSource": null,
+            "contentId": null,
+            "content": null,
+            "title": name,
+            "languages": null,
+            "episodes": null,
+            "videoResolution": resolution,
+            "videoSource": source,
+            "videoCodec": codec,
+            "video3d": video_3d,
+            "videoModifier": modifier,
+            "releaseGroup": release_group,
+            "seeders": seeders,
+            "leechers": leechers,
+            "peersUpdatedAt": null,
+            "publishedAt": published_at.to_rfc3339(),
+            "createdAt": created_at.to_rfc3339(),
+            "updatedAt": updated_at.to_rfc3339(),
+            "matchedFiles": [],
+            "matchedFilesCount": 0,
+            "torrent": {
+                "infoHash": info_hash,
+                "name": name,
+                "size": size,
+                "hasFilesInfo": files_status != "no_info",
+                "singleFile": files_status == "single",
+                "extension": null,
+                "filesStatus": files_status,
+                "filesCount": files_count,
+                "fileType": null,
+                "fileTypes": null,
+                "files": null,
+                "sources": [{ "key": "dht", "name": "DHT", "importId": null, "seeders": seeders, "leechers": leechers }],
+                "seeders": seeders,
+                "leechers": leechers,
+                "tagNames": [],
+                "magnetUri": magnet,
+                "createdAt": created_at.to_rfc3339(),
+                "updatedAt": updated_at.to_rfc3339(),
+            }
+        }));
+    }
+    Ok(json!({
+        "totalCount": total_count,
+        "totalCountIsEstimate": false,
+        "hasNextPage": offset + limit < total_count,
+        "items": items,
+        "aggregations": {
+            "contentType": [], "torrentSource": [], "torrentTag": [], "torrentFileType": [],
+            "language": [], "genre": [], "releaseYear": [], "videoResolution": [], "videoSource": []
+        }
+    }))
+}
+
+async fn torznab_api(State(state): State<AppState>, RawQuery(query): RawQuery) -> Response {
+    torznab_handle(state, None, query).await
+}
+
+async fn torznab_api_profile(
+    State(state): State<AppState>,
+    Path(profile): Path<String>,
+    RawQuery(query): RawQuery,
+) -> Response {
+    torznab_handle(state, Some(profile), query).await
+}
+
+async fn torznab_handle(
+    state: AppState,
+    profile: Option<String>,
+    query: Option<String>,
+) -> Response {
+    let mut params: Vec<(String, String)> = query
+        .as_deref()
+        .map(|q| {
+            url::form_urlencoded::parse(q.as_bytes())
+                .into_owned()
+                .collect()
+        })
+        .unwrap_or_default();
+    for (k, v) in params.clone() {
+        if v.is_empty() {
+            params.retain(|(key, _)| key != &k);
+        }
+    }
+    let get = |name: &str| -> Option<String> {
+        params
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case(name))
+            .map(|(_, v)| v.clone())
+    };
+    if let Some(p) = profile {
+        if !p.is_empty() && p != "api" && p != "default" {
+            return torznab_xml_error(
+                StatusCode::NOT_FOUND,
+                100,
+                &format!("profile not found: {p}"),
+            );
+        }
+    }
+    let t = get("t").unwrap_or_default();
+    if t.is_empty() {
+        return torznab_xml_error(StatusCode::OK, 200, "missing parameter (t)");
+    }
+    if t == "caps" {
+        return xml_response(torznab_caps_xml());
+    }
+    if !["search", "movie", "tvsearch", "music", "book"].contains(&t.as_str()) {
+        return torznab_xml_error(StatusCode::OK, 202, &format!("unsupported function: {t}"));
+    }
+    let q = get("q").unwrap_or_default();
+    let limit = get("limit")
+        .and_then(|v| v.parse::<i64>().ok())
+        .filter(|v| *v > 0)
+        .map(|v| v.min(100))
+        .unwrap_or(100);
+    let offset = get("offset")
+        .and_then(|v| v.parse::<i64>().ok())
+        .filter(|v| *v >= 0)
+        .map(|v| v.min(10_000))
+        .unwrap_or(0);
+    let cats: Vec<i64> = params
+        .iter()
+        .filter(|(k, _)| k.eq_ignore_ascii_case("cat"))
+        .flat_map(|(_, v)| v.split(',').filter_map(|c| c.parse::<i64>().ok()))
+        .collect();
+    let content_types = categories_to_content_types(&cats);
+
+    let mut where_sql = String::from("TRUE");
+    let mut binds: Vec<String> = Vec::new();
+    if !q.trim().is_empty() {
+        binds.push(q.clone());
+        where_sql.push_str(&format!(
+            " AND (t.name ILIKE '%' || ${} || '%' OR tc.tsv @@ plainto_tsquery('simple', ${}))",
+            binds.len(),
+            binds.len()
+        ));
+    }
+    if !content_types.is_empty() {
+        let idx = binds.len() + 1;
+        // Use fixed content type OR list with simple escaping (known enum values).
+        let mut ors = Vec::new();
+        for ct in &content_types {
+            if !ct.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
+                continue;
+            }
+            ors.push(format!("tc.content_type = '{ct}'"));
+        }
+        if !ors.is_empty() {
+            where_sql.push_str(&format!(" AND ({})", ors.join(" OR ")));
+        }
+        let _ = idx;
+    }
+    let count_sql = format!(
+        "SELECT count(*) FROM torrent_contents tc JOIN torrents t ON t.info_hash = tc.info_hash WHERE {where_sql}"
+    );
+    let mut cq = sqlx::query_scalar::<_, i64>(&count_sql);
+    for b in &binds {
+        cq = cq.bind(b);
+    }
+    let total = cq.fetch_one(&state.pool).await.unwrap_or(0);
+    let sql = format!(
+        "SELECT t.info_hash, t.name, t.size, tc.seeders, tc.leechers, tc.content_type, tc.published_at
+         FROM torrent_contents tc JOIN torrents t ON t.info_hash = tc.info_hash
+         WHERE {where_sql}
+         ORDER BY tc.published_at DESC, t.info_hash DESC
+         LIMIT ${} OFFSET ${}",
+        binds.len() + 1,
+        binds.len() + 2
+    );
+    let mut rows_q = sqlx::query(&sql);
+    for b in &binds {
+        rows_q = rows_q.bind(b);
+    }
+    rows_q = rows_q.bind(limit).bind(offset);
+    let rows = rows_q.fetch_all(&state.pool).await.unwrap_or_default();
+    let mut items_xml = String::new();
+    for row in rows {
+        let info_hash: Vec<u8> = row.try_get("info_hash").unwrap_or_default();
+        let info_hash = hex::encode(info_hash);
+        let name: String = row.try_get("name").unwrap_or_default();
+        let size: i64 = row.try_get("size").unwrap_or(0);
+        let seeders: Option<i32> = row.try_get("seeders").ok().flatten();
+        let leechers: Option<i32> = row.try_get("leechers").ok().flatten();
+        let content_type: Option<String> = row.try_get("content_type").ok().flatten();
+        let published_at: DateTime<Utc> =
+            row.try_get("published_at").unwrap_or_else(|_| Utc::now());
+        let category = content_type_to_category(content_type.as_deref());
+        let magnet = format!(
+            "magnet:?xt=urn:btih:{}&dn={}",
+            info_hash,
+            urlencoding(&name)
+        );
+        items_xml.push_str(&format!(
+            "<item><title>{}</title><guid isPermaLink=\"true\">{}</guid><pubDate>{}</pubDate><category>{}</category><link>{}?t=get&amp;id={}</link><size>{}</size><description>{}</description><comments>{}</comments><enclosure url=\"{}\" length=\"{}\" type=\"application/x-bittorrent;x-scheme-handler/magnet\" /><torznab:attr name=\"category\" value=\"{}\" />{}{}<torznab:attr name=\"infohash\" value=\"{}\" /></item>",
+            xml_escape(&name),
+            xml_escape(&info_hash),
+            published_at.format("%a, %d %b %Y %H:%M:%S +0000"),
+            category,
+            xml_escape(&format!("{}/torznab/api", "")),
+            info_hash,
+            size,
+            xml_escape(&name),
+            xml_escape(&format!("/torznab/api?t=search&q={}", urlencoding(&name))),
+            xml_escape(&magnet),
+            size,
+            category,
+            seeders.map(|s| format!("<torznab:attr name=\"seeders\" value=\"{s}\" />")).unwrap_or_default(),
+            leechers.map(|l| format!("<torznab:attr name=\"leechers\" value=\"{l}\" />")).unwrap_or_default(),
+            xml_escape(&info_hash),
+        ));
+    }
+    let xml = format!(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?><rss version=\"2.0\" xmlns:atom=\"http://www.w3.org/2005/Atom\" xmlns:torznab=\"http://torznab.com/schemas/2015/feed\"><channel><title>bitmagnet</title><link>/torznab/api</link><description>bitmagnet-ng</description><generator>bitmagnet-ng</generator><torznab:response offset=\"{offset}\" total=\"{total}\" />{items_xml}</channel></rss>"
+    );
+    xml_response(xml)
+}
+
+fn xml_response(xml: String) -> Response {
+    (
+        StatusCode::OK,
+        [(header::CONTENT_TYPE, "application/xml; charset=utf-8")],
+        xml,
+    )
+        .into_response()
+}
+
+fn torznab_xml_error(status: StatusCode, code: i64, description: &str) -> Response {
+    let xml = format!(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?><error code=\"{code}\" description=\"{}\" />",
+        xml_escape(description)
+    );
+    (
+        status,
+        [(header::CONTENT_TYPE, "application/xml; charset=utf-8")],
+        xml,
+    )
+        .into_response()
+}
+
+fn torznab_caps_xml() -> String {
+    let cats = [
+        (
+            2000,
+            "Movies",
+            vec![
+                (2030, "Movies/SD"),
+                (2040, "Movies/HD"),
+                (2045, "Movies/UHD"),
+                (2060, "Movies/3D"),
+            ],
+        ),
+        (
+            3000,
+            "Audio",
+            vec![
+                (3030, "Audio/Audiobook"),
+                (3010, "Audio/MP3"),
+                (3040, "Audio/Lossless"),
+            ],
+        ),
+        (4000, "PC", vec![(4050, "PC/Games"), (4010, "PC/0day")]),
+        (
+            5000,
+            "TV",
+            vec![(5030, "TV/SD"), (5040, "TV/HD"), (5045, "TV/UHD")],
+        ),
+        (
+            6000,
+            "XXX",
+            vec![(6030, "XXX/DVD"), (6040, "XXX/HD"), (6045, "XXX/UHD")],
+        ),
+        (
+            7000,
+            "Books",
+            vec![
+                (7020, "Books/EBook"),
+                (7030, "Books/Comics"),
+                (7010, "Books/Mags"),
+            ],
+        ),
+        (8000, "Other", vec![]),
+    ];
+    let mut cats_xml = String::new();
+    for (id, name, subs) in cats {
+        cats_xml.push_str(&format!("<category id=\"{id}\" name=\"{name}\">"));
+        for (sid, sname) in subs {
+            cats_xml.push_str(&format!("<subcat id=\"{sid}\" name=\"{sname}\" />"));
+        }
+        cats_xml.push_str("</category>");
+    }
+    format!(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?><caps><server title=\"bitmagnet\" /><limits max=\"100\" default=\"100\" /><searching><search available=\"yes\" supportedParams=\"q,imdbid,tmdbid,tvdbid\" /><tv-search available=\"yes\" supportedParams=\"q,imdbid,tmdbid,tvdbid,season,ep\" /><movie-search available=\"yes\" supportedParams=\"q,imdbid,tmdbid\" /><music-search available=\"yes\" supportedParams=\"q\" /><audio-search available=\"no\" /><book-search available=\"yes\" supportedParams=\"q\" /></searching><categories>{cats_xml}</categories><tags /></caps>"
+    )
+}
+
+fn categories_to_content_types(cats: &[i64]) -> Vec<String> {
+    let mut out = Vec::new();
+    for cat in cats {
+        let v = match *cat {
+            2000 | 2030 | 2040 | 2045 | 2060 => "movie",
+            5000 | 5030 | 5040 | 5045 => "tv_show",
+            3000 | 3010 | 3040 => "music",
+            3030 => "audiobook",
+            4000 | 4010 | 4050 => "software",
+            6000 | 6030 | 6040 | 6045 => "xxx",
+            7000 | 7010 | 7020 => "ebook",
+            7030 => "comic",
+            _ => continue,
+        };
+        out.push(v.to_string());
+    }
+    out.sort();
+    out.dedup();
+    out
+}
+
+fn content_type_to_category(content_type: Option<&str>) -> i64 {
+    match content_type {
+        Some("movie") => 2040,
+        Some("tv_show") => 5040,
+        Some("music") => 3010,
+        Some("audiobook") => 3030,
+        Some("ebook") => 7020,
+        Some("comic") => 7030,
+        Some("software") | Some("game") => 4050,
+        Some("xxx") => 6040,
+        _ => 8000,
+    }
+}
+
+fn xml_escape(input: &str) -> String {
+    input
+        .replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+        .replace('\'', "&apos;")
+}
+
+fn urlencoding(input: &str) -> String {
+    url::form_urlencoded::byte_serialize(input.as_bytes()).collect()
+}
+
+async fn import(State(state): State<AppState>, body: Bytes) -> Response {
+    let text = String::from_utf8_lossy(&body);
+    let mut imported = 0usize;
+    for line in text.lines() {
+        let line = line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        let Ok(value) = serde_json::from_str::<Value>(line) else {
+            return (StatusCode::BAD_REQUEST, "invalid JSON item\n").into_response();
+        };
+        let get = |names: &[&str]| -> Option<String> {
+            for name in names {
+                if let Some(v) = value.get(*name) {
+                    if let Some(s) = v.as_str() {
+                        return Some(s.to_string());
+                    }
+                }
+            }
+            None
+        };
+        let Some(info_hash_str) = get(&["infoHash", "InfoHash"]) else {
+            return (StatusCode::BAD_REQUEST, "missing infoHash\n").into_response();
+        };
+        let Ok(info_hash) = info_hash_str.parse::<crate::protocol::id::Id>() else {
+            return (StatusCode::BAD_REQUEST, "invalid infoHash\n").into_response();
+        };
+        let name = get(&["name", "Name"])
+            .or_else(|| get(&["title", "Title"]))
+            .unwrap_or_else(|| info_hash.to_hex());
+        let size = value
+            .get("size")
+            .or_else(|| value.get("Size"))
+            .and_then(Value::as_u64)
+            .unwrap_or(0) as i64;
+        let source = get(&["source", "Source"]).unwrap_or_else(|| "import".to_string());
+        let content_type = get(&["contentType", "ContentType"]);
+        let existing: Option<Vec<u8>> =
+            sqlx::query_scalar("SELECT info_hash FROM torrents WHERE info_hash = $1")
+                .bind(&info_hash.0[..])
+                .fetch_optional(&state.pool)
+                .await
+                .unwrap_or(None);
+        if existing.is_none() && size == 0 && get(&["name", "Name"]).is_none() {
+            // bare infohash without metadata cannot be stored as a named torrent yet
+            continue;
+        }
+        let res = sqlx::query(
+            "INSERT INTO torrents (info_hash, name, size, private, files_status, created_at, updated_at)
+             VALUES ($1, $2, $3, false, 'no_info', now(), now())
+             ON CONFLICT (info_hash) DO NOTHING",
+        )
+        .bind(&info_hash.0[..])
+        .bind(&name)
+        .bind(size)
+        .execute(&state.pool)
+        .await;
+        if res.is_err() {
+            return (StatusCode::INTERNAL_SERVER_ERROR, "database error\n").into_response();
+        }
+        let _ = sqlx::query(
+            "INSERT INTO torrent_sources (key, name, created_at, updated_at) VALUES ($1, $1, now(), now()) ON CONFLICT DO NOTHING",
+        )
+        .bind(&source)
+        .execute(&state.pool)
+        .await;
+        let _ = sqlx::query(
+            "INSERT INTO torrents_torrent_sources (source, info_hash, created_at, updated_at)
+             VALUES ($1, $2, now(), now()) ON CONFLICT DO NOTHING",
+        )
+        .bind(&source)
+        .bind(&info_hash.0[..])
+        .execute(&state.pool)
+        .await;
+        let _ = sqlx::query(
+            "INSERT INTO torrent_contents (info_hash, content_type, created_at, updated_at, tsv, published_at, size)
+             VALUES ($1, $2, now(), now(), to_tsvector('simple', $3), now(), $4)",
+        )
+        .bind(&info_hash.0[..])
+        .bind(&content_type)
+        .bind(&name)
+        .bind(size)
+        .execute(&state.pool)
+        .await;
+        imported += 1;
+    }
+    (
+        StatusCode::OK,
+        [(header::CONTENT_TYPE, "text/plain; charset=utf-8")],
+        format!("{imported} items imported\nimport complete\n"),
+    )
+        .into_response()
+}
+
+async fn webui_index(State(state): State<AppState>) -> Response {
+    serve_webui_file(&state, "index.html").await
+}
+
+async fn webui_file(State(state): State<AppState>, Path(path): Path<String>) -> Response {
+    serve_webui_file(&state, &path).await
+}
+
+fn content_type_for_path(path: &str) -> &'static str {
+    match std::path::Path::new(path)
+        .extension()
+        .and_then(|e| e.to_str())
+    {
+        Some("html") => "text/html; charset=utf-8",
+        Some("js") | Some("mjs") => "application/javascript; charset=utf-8",
+        Some("css") => "text/css; charset=utf-8",
+        Some("json") => "application/json",
+        Some("svg") => "image/svg+xml",
+        Some("png") => "image/png",
+        Some("ico") => "image/x-icon",
+        Some("woff") => "font/woff",
+        Some("woff2") => "font/woff2",
+        Some("webp") => "image/webp",
+        Some("txt") => "text/plain; charset=utf-8",
+        _ => "application/octet-stream",
+    }
+}
+
+fn placeholder_html() -> String {
+    "<!doctype html><html><head><title>bitmagnet-ng</title></head><body><h1>bitmagnet-ng</h1><p>Web UI assets are not built. Build webui with Bun and place output in webui/dist.</p></body></html>".to_string()
+}
+
+async fn serve_webui_file(state: &AppState, path: &str) -> Response {
+    let clean = path.trim_start_matches('/');
+    if clean.split('/').any(|seg| seg == ".." || seg.is_empty()) && !clean.is_empty() {
+        return (StatusCode::BAD_REQUEST, "invalid path").into_response();
+    }
+    let candidate = if clean.is_empty() {
+        "index.html"
+    } else {
+        clean
+    };
+    if let Some(dir) = &state.webui_dir {
+        let dir = dir.clone();
+        let mut file_path = dir.join(candidate);
+        if !file_path.exists() {
+            file_path = dir.join("index.html");
+        }
+        return match tokio::fs::read(&file_path).await {
+            Ok(bytes) => {
+                let content_type = content_type_for_path(file_path.to_string_lossy().as_ref());
+                (
+                    StatusCode::OK,
+                    [(header::CONTENT_TYPE, content_type)],
+                    bytes,
+                )
+                    .into_response()
+            }
+            Err(_) => (
+                StatusCode::OK,
+                [(header::CONTENT_TYPE, "text/html; charset=utf-8")],
+                placeholder_html(),
+            )
+                .into_response(),
+        };
+    }
+
+    let mut selected = webui_assets::FILES
+        .iter()
+        .find(|(name, _)| *name == candidate)
+        .copied();
+    if selected.is_none() && candidate != "index.html" {
+        selected = webui_assets::FILES
+            .iter()
+            .find(|(name, _)| *name == "index.html")
+            .copied();
+    }
+    match selected {
+        Some((name, bytes)) => (
+            StatusCode::OK,
+            [(header::CONTENT_TYPE, content_type_for_path(name))],
+            bytes.to_vec(),
+        )
+            .into_response(),
+        None => (
+            StatusCode::OK,
+            [(header::CONTENT_TYPE, "text/html; charset=utf-8")],
+            placeholder_html(),
+        )
+            .into_response(),
+    }
+}
+
+pub async fn serve(
+    config: HttpConfig,
+    pool: PgPool,
+    shutdown: CancellationToken,
+) -> std::io::Result<()> {
+    let state = AppState {
+        pool,
+        base_path: config.normalized_base_path(),
+        webui_dir: config.webui_dir,
+    };
+    let router = build_router(state);
+    let listener = tokio::net::TcpListener::bind(&config.local_address).await?;
+    tracing::info!(addr = %listener.local_addr().unwrap_or_else(|_| "unknown".parse().unwrap()), "HTTP server listening");
+    axum::serve(listener, router)
+        .with_graceful_shutdown(async move {
+            shutdown.cancelled().await;
+        })
+        .await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::body::Body;
+    use axum::http::Request;
+    use tower::ServiceExt;
+
+    #[test]
+    fn base_path_normalization_matches_go() {
+        let cases = [
+            ("", ""),
+            ("   ", ""),
+            ("/", ""),
+            ("///", ""),
+            ("bitmagnet", "/bitmagnet"),
+            ("/bitmagnet", "/bitmagnet"),
+            ("/bitmagnet/", "/bitmagnet"),
+            (" /apps/bitmagnet/// ", "/apps/bitmagnet"),
+        ];
+        for (input, expected) in cases {
+            assert_eq!(normalize_base_path(input), expected, "input={input:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn torznab_caps_and_webui_routes_work_without_database() {
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .connect_lazy("postgres://localhost/none")
+            .unwrap();
+        let state = AppState {
+            pool,
+            base_path: "/bitmagnet".to_string(),
+            webui_dir: None,
+        };
+        let app = build_router(state);
+        let res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/bitmagnet/torznab/api?t=caps")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(res.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let text = String::from_utf8_lossy(&bytes);
+        assert!(text.contains("<caps>"));
+        assert!(text.contains("supportedParams"));
+
+        let res = app
+            .oneshot(Request::builder().uri("/").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert!(res.status().is_redirection());
+        assert_eq!(
+            res.headers().get("location").unwrap().to_str().unwrap(),
+            "/bitmagnet/webui/"
+        );
+    }
+
+    #[tokio::test]
+    async fn embedded_webui_index_is_served() {
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .connect_lazy("postgres://localhost/none")
+            .unwrap();
+        let state = AppState {
+            pool,
+            base_path: String::new(),
+            webui_dir: None,
+        };
+        let app = build_router(state);
+        let res = app
+            .oneshot(
+                Request::builder()
+                    .uri("/webui/")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(res.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let text = String::from_utf8_lossy(&bytes);
+        assert!(text.contains("<div id=\"root\">"), "got: {text}");
+        assert!(text.contains("assets/"));
+    }
+}

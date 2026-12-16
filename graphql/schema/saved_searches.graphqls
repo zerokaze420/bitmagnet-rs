@@ -1,0 +1,107 @@
+type SavedSearchQuery {
+  list: SavedSearchListResult!
+}
+
+type SavedSearchListResult {
+  items: [SavedSearch!]!
+}
+
+type SavedSearchMutation {
+  create(input: SavedSearchCreateInput!): SavedSearch!
+  update(input: SavedSearchUpdateInput!): SavedSearch!
+  delete(id: ID!): Void
+}
+
+type SavedSearch {
+  id: ID!
+  name: String!
+  slug: String!
+  queryParams: SavedSearchParams!
+  feedEnabled: Boolean!
+  feedLimit: Int!
+  createdAt: DateTime!
+  updatedAt: DateTime!
+}
+
+type SavedSearchIntRange {
+  min: Int
+  max: Int
+}
+
+type SavedSearchPublishedRange {
+  preset: String
+  from: String
+  to: String
+}
+
+type SavedSearchOrderBy {
+  field: TorrentContentOrderByField!
+  descending: Boolean!
+}
+
+type SavedSearchFacets {
+  genre: [String!]
+  language: [String!]
+  fileType: [String!]
+  torrentSource: [String!]
+  torrentTag: [String!]
+  videoResolution: [String!]
+  videoSource: [String!]
+}
+
+type SavedSearchParams {
+  queryString: String
+  searchScope: TorrentContentSearchScope
+  partialMatch: Boolean
+  contentType: String
+  sizeRange: SavedSearchIntRange
+  seedersRange: SavedSearchIntRange
+  publishedRange: SavedSearchPublishedRange
+  facets: SavedSearchFacets!
+  orderBy: SavedSearchOrderBy
+}
+
+input SavedSearchPublishedRangeInput {
+  preset: String
+  from: String
+  to: String
+}
+
+input SavedSearchFacetsInput {
+  genre: [String!]
+  language: [String!]
+  fileType: [String!]
+  torrentSource: [String!]
+  torrentTag: [String!]
+  videoResolution: [String!]
+  videoSource: [String!]
+}
+
+input SavedSearchParamsInput {
+  queryString: String
+  searchScope: TorrentContentSearchScope
+  partialMatch: Boolean
+  contentType: String
+  sizeRange: IntRangeInput
+  seedersRange: IntRangeInput
+  publishedRange: SavedSearchPublishedRangeInput
+  facets: SavedSearchFacetsInput
+  orderBy: TorrentContentOrderByInput
+}
+
+input SavedSearchCreateInput {
+  name: String!
+  slug: String
+  queryParams: SavedSearchParamsInput!
+  feedEnabled: Boolean
+  feedLimit: Int
+}
+
+input SavedSearchUpdateInput {
+  id: ID!
+  name: String
+  slug: String
+  queryParams: SavedSearchParamsInput
+  feedEnabled: Boolean
+  feedLimit: Int
+}

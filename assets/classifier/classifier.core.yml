@@ -1,0 +1,420 @@
+$schema: "https://bitmagnet-ng.github.io/schemas/classifier-1.0.json"
+workflows:
+  default:
+    # delete torrents containing banned keywords:
+    - if_else:
+        condition: "([torrent.baseName] + torrent.files.map(f, f.basePath)).join(' ').matches(keywords.banned)"
+        if_action: delete
+    # try to identify content type for torrents without a hinted content type:
+    - if_else:
+        condition: "result.contentType == contentType.unknown"
+        if_action:
+          find_match:
+            # match audiobooks:
+            - if_else:
+                condition:
+                  and:
+                    - "torrent.files.map(f, f.extension in extensions.audio ? f.size : - f.size).sum() > 50*mb"
+                    - or:
+                        - "torrent.baseName.matches(keywords.audiobook)"
+                        - "torrent.files.filter(f, f.extension in extensions.audiobook).size() > 0"
+                if_action:
+                  set_content_type: audiobook
+                else_action: unmatched
+            # match comics:
+            - if_else:
+                condition: "torrent.files.map(f, f.extension in extensions.comic ? f.size : - f.size).sum() > 0"
+                if_action:
+                  set_content_type: comic
+                else_action: unmatched
+            # match ebooks:
+            - if_else:
+                condition: "torrent.files.map(f, f.extension in extensions.ebook ? f.size : - f.size).sum() > 0"
+                if_action:
+                  set_content_type: ebook
+                else_action: unmatched
+            # match music:
+            - if_else:
+                condition:
+                  or:
+                    - "torrent.files.map(f, f.extension in extensions.music ? f.size : - f.size).sum() > 0"
+                    - and:
+                        - "torrent.baseName.matches(keywords.music)"
+                        - "torrent.files.map(f, f.extension in extensions.audio ? f.size : - f.size).sum() > 0"
+                if_action:
+                  set_content_type: music
+                else_action: unmatched
+            # match software:
+            - if_else:
+                condition: "torrent.files.map(f, f.extension in extensions.software ? f.size : - f.size).sum() > 0"
+                if_action:
+                  set_content_type: software
+                else_action: unmatched
+            # match xxx (strong adult keywords first, then TV episode markers before weak xxx keywords):
+            - if_else:
+                condition:
+                  and:
+                    - "torrent.files.map(f, (f.extension in extensions.video || f.extension in extensions.image) ? f.size : - f.size).sum() > 0"
+                    - "([torrent.baseName] + torrent.files.map(f, f.basePath)).join(' ').matches(keywords.xxx_strong)"
+                if_action:
+                  set_content_type: xxx
+                else_action: unmatched
+            - if_else:
+                condition:
+                  and:
+                    - "torrent.files.map(f, f.extension in extensions.video ? f.size : - f.size).sum() > 100*mb"
+                    - "torrent.baseName.matches('(?i)((^|[^a-z0-9])(s[0-9]{1,2}[._ -]*e[0-9]{1,4}|[0-9]{1,2}x[0-9]{2,4}|(season|temporada|staffel|saison|stagione|sezon)[._ -]+[0-9]{1,2})([^a-z0-9]|$)|第[0-9]{1,2}季|第[0-9]{1,4}[集話话回])')"
+                if_action:
+                  set_content_type: tv_show
+                else_action: unmatched
+            - if_else:
+                condition:
+                  and:
+                    - "torrent.files.map(f, (f.extension in extensions.video || f.extension in extensions.image) ? f.size : - f.size).sum() > 0"
+                    - "([torrent.baseName] + torrent.files.map(f, f.basePath)).join(' ').matches(keywords.xxx)"
+                if_action:
+                  set_content_type: xxx
+                else_action: unmatched
+            # name-only fallbacks for fileless imports (no file size metadata):
+            - if_else:
+                condition: "torrent.files.map(f, f.size).sum() == 0 && torrent.baseName.matches(keywords.xxx_strong)"
+                if_action:
+                  set_content_type: xxx
+                else_action: unmatched
+            - if_else:
+                condition: "torrent.files.map(f, f.size).sum() == 0 && torrent.baseName.matches('(?i)((^|[^a-z0-9])(s[0-9]{1,2}[._ -]*e[0-9]{1,4}|[0-9]{1,2}x[0-9]{2,4}|(season|temporada|staffel|saison|stagione|sezon)[._ -]+[0-9]{1,2})([^a-z0-9]|$)|第[0-9]{1,2}季|第[0-9]{1,4}[集話话回])')"
+                if_action:
+                  set_content_type: tv_show
+                else_action: unmatched
+            - if_else:
+                condition: "torrent.files.map(f, f.size).sum() == 0 && torrent.baseName.matches('(?i)(^|[^a-z0-9])(audiobooks?|unabridged|narrated)([^a-z0-9]|$)')"
+                if_action:
+                  set_content_type: audiobook
+                else_action: unmatched
+            - if_else:
+                condition: "torrent.files.map(f, f.size).sum() == 0 && torrent.baseName.matches('(?i)(^|[^a-z0-9])(cbz|cbr|cb7)([^a-z0-9]|$)')"
+                if_action:
+                  set_content_type: comic
+                else_action: unmatched
+            - if_else:
+                condition: "torrent.files.map(f, f.size).sum() == 0 && torrent.baseName.matches('(?i)(^|[^a-z0-9])(epub|mobi|azw3)([^a-z0-9]|$)')"
+                if_action:
+                  set_content_type: ebook
+                else_action: unmatched
+            - if_else:
+                condition: "torrent.files.map(f, f.size).sum() == 0 && torrent.baseName.matches('(?i)(^|[^a-z0-9])(flac|mp3|320kbps|discography|vinyl|web-?flac)([^a-z0-9]|$)')"
+                if_action:
+                  set_content_type: music
+                else_action: unmatched
+            - if_else:
+                condition: "torrent.files.map(f, f.size).sum() == 0 && torrent.baseName.matches(keywords.xxx)"
+                if_action:
+                  set_content_type: xxx
+                else_action: unmatched
+    # if the name contains a full date, attach it to the result as it's a good indicator of content type:
+    - find_match:
+        - parse_date
+    # if we know a content ID that isn't already attached, try to attach it, either from the local `content` table or an API integration:
+    - if_else:
+        condition:
+          and:
+            - "torrent.hasHintedContentId && !result.hasAttachedContent"
+            # we might as well save work by restricting this to content types that have an API integration:
+            - "result.contentType in [contentType.movie, contentType.tv_show, contentType.xxx]"
+        if_action:
+          find_match:
+            - attach_local_content_by_id
+            - if_else:
+                condition: "flags.apis_enabled && flags.tmdb_enabled"
+                if_action: attach_tmdb_content_by_id
+                else_action: unmatched
+            - if_else:
+                condition: "flags.apis_enabled && flags.omdb_enabled"
+                if_action: attach_omdb_content_by_id
+                else_action: unmatched
+    # parse video-related attributes for video torrents (including the base title, needed for the next step):
+    - if_else:
+        condition:
+          or:
+            - "result.contentType in [contentType.movie, contentType.tv_show]"
+            - "torrent.files.map(f, f.extension in extensions.video ? f.size : - f.size).sum() > 100*mb"
+            - "torrent.files.map(f, f.size).sum() == 0 && result.contentType == contentType.unknown && (torrent.files.filter(f, f.extension in extensions.video).size() > 0 || torrent.baseName.matches('(?i)((^|[^a-z0-9])(2160p|1080p|720p|480p|4k|uhd|web-?dl|webrip|bluray|bdrip|brrip|hdrip|dvdrip|hdtv|x264|x265|h[.]?264|h[.]?265|hevc|av1|xvid)([^a-z0-9]|$)|第[0-9]{1,2}季|第[0-9]{1,4}[集話话回])'))"
+        if_action:
+          find_match:
+            # parse video-related attributes from the torrent name;
+            # if the content type wasn't previously specified and the name format doesn't suggest a movie or TV show, a "no match" will be returned:
+            - parse_video_content
+    # if content isn't already attached, and a base title has been parsed, then search for the content, either from the local `content` table or an API integration:
+    - if_else:
+        condition: "!result.hasAttachedContent && result.hasBaseTitle"
+        if_action:
+          find_match:
+            - if_else:
+                condition: "flags.local_search_enabled"
+                if_action: attach_local_content_by_search
+                else_action: unmatched
+            - if_else:
+                condition: "flags.apis_enabled && flags.tmdb_enabled"
+                if_action: attach_tmdb_content_by_search
+                else_action: unmatched
+            - if_else:
+                condition: "flags.apis_enabled && flags.matchlab_enabled"
+                if_action: attach_matchlab_content_by_search
+                else_action: unmatched
+            - if_else:
+                condition: "flags.apis_enabled && flags.omdb_enabled"
+                if_action: attach_omdb_content_by_search
+                else_action: unmatched
+    # optional ThePornDB metadata lookup for adult torrents:
+    - if_else:
+        condition: "!result.hasAttachedContent && result.contentType == contentType.xxx && flags.apis_enabled && flags.theporndb_enabled"
+        if_action:
+          find_match:
+            - attach_theporndb_content_by_search
+    # optional opt-in LLM fallback for unknown or unattached video torrents:
+    - if_else:
+        condition:
+          and:
+            - "flags.apis_enabled"
+            - "flags.llm_enabled"
+            - or:
+                - "result.contentType == contentType.unknown"
+                - "!result.hasAttachedContent && result.contentType in [contentType.movie, contentType.tv_show]"
+        if_action:
+          find_match:
+            - if_else:
+                condition: "true"
+                if_action:
+                  - classify_llm
+                  - if_else:
+                      condition: "!result.hasAttachedContent && result.hasBaseTitle && result.contentType in [contentType.movie, contentType.tv_show]"
+                      if_action:
+                        find_match:
+                          - if_else:
+                              condition: "flags.local_search_enabled"
+                              if_action: attach_local_content_by_search
+                              else_action: unmatched
+                          - if_else:
+                              condition: "flags.apis_enabled && flags.tmdb_enabled"
+                              if_action: attach_tmdb_content_by_search
+                              else_action: unmatched
+                          - if_else:
+                              condition: "flags.apis_enabled && flags.matchlab_enabled"
+                              if_action: attach_matchlab_content_by_search
+                              else_action: unmatched
+                          - if_else:
+                              condition: "flags.apis_enabled && flags.omdb_enabled"
+                              if_action: attach_omdb_content_by_search
+                              else_action: unmatched
+    # delete specific content types based on the configured flags:
+    - if_else:
+        condition:
+          or:
+            - "result.contentType in flags.delete_content_types"
+            - "flags.delete_xxx && result.contentType == contentType.xxx"
+        if_action: delete
+extensions:
+  archive:
+    - zip
+    - rar
+    - tar
+    - gz
+    - 7z
+    - iso
+    - bz2
+    - bin
+    - cue
+  audio:
+    - mp3
+    - wav
+    - flac
+    - aac
+    - ogg
+    - m4a
+    - m4b
+    - mid
+    - dsf
+  audiobook:
+    - m4b
+  comic:
+    - cb7
+    - cba
+    - cbr
+    - cbt
+    - cbz
+  ebook:
+    - azw
+    - azw3
+    - azw4
+    - azw8
+    - chm
+    - doc
+    - docx
+    - djvu
+    - epub
+    - lit
+    - mobi
+    - odt
+    - pdf
+    - rtf
+  image:
+    - jpg
+    - jpeg
+    - png
+    - gif
+    - bmp
+    - svg
+    - dds
+    - psd
+    - tif
+    - tiff
+    - ico
+  music:
+    - ape
+    - dsf
+    - flac
+  software:
+    - apk
+    - app
+    - bat
+    - deb
+    - dll
+    - dmg
+    - exe
+    - iso
+    - jar
+    - lua
+    - msi
+    - package
+    - pkg
+    - rpm
+    - sh
+  video:
+    - mp4
+    - mkv
+    - avi
+    - iso
+    - mov
+    - wmv
+    - flv
+    - m4v
+    - mpg
+    - mpeg
+    - ts
+    - vob
+keywords:
+  audiobook:
+    - audiobooks?
+    - books?
+    - (un)?abridged
+    - narrated
+    - novels?
+    - "*biograph*"
+  music:
+    - discography
+    - music
+    - album
+    - \V.?\A.?
+    - various artists
+    - compilation
+    - ep
+    - lp
+    - single
+    - vinyl
+    - classical
+    - disco
+    - folk
+    - hits
+    - house
+    - indie
+    - jazz
+    - metal
+    - pop
+    - reggae
+    - rock
+    - trance
+  xxx_strong:
+    - anal
+    - blowjobs?
+    - boob*
+    - cocks?
+    - cum*
+    - "*gloryhole*"
+    - milf*
+    - nubile*
+    - onlyfans
+    - orgasm*
+    - "*porn*"
+    - pussy
+    - slut*
+    - threesome
+    - tits?
+    - "*wank*"
+    - "*xxx*"
+  xxx:
+    - anal
+    - ass
+    - blowjobs?
+    - boob*
+    - cocks?
+    - cum*
+    - dicks?
+    - erotic*
+    - "*fuck*"
+    - "*gloryhole*"
+    - hardcore
+    - kink*
+    - milf*
+    - nubile*
+    - onlyfans
+    - orgasm*
+    - orgy
+    - "*porn*"
+    - pov
+    - pussy
+    - seduc*
+    - sex*
+    - slut*
+    - tits?
+    - threesome
+    - "*wank*"
+    - "*xxx*"
+  banned:
+    - pa?edo(fil*|phil*)?
+    - preteen
+    - pthc
+    - ptsc
+    - lsbar
+    - lsm
+    - underage
+    - hebefilia
+    - opva
+    - child ?porn*
+    - child ?lover*
+    - porno ?child*
+    - kidd(y*|ie*) ?porn
+    - young ?video ?models
+    - childfugga
+    - kinderkutje
+    - yvm
+    - (#|10|11|12|13|14|15|16|17) ?y ?o
+flag_definitions:
+  local_search_enabled: bool
+  apis_enabled: bool
+  tmdb_enabled: bool
+  omdb_enabled: bool
+  theporndb_enabled: bool
+  matchlab_enabled: bool
+  llm_enabled: bool
+  delete_content_types: content_type_list
+  delete_xxx: bool
+flags:
+  local_search_enabled: true
+  apis_enabled: true
+  tmdb_enabled: true
+  omdb_enabled: false
+  theporndb_enabled: false
+  matchlab_enabled: false
+  llm_enabled: false
+  delete_content_types: []
+  delete_xxx: false

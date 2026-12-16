@@ -1,0 +1,46 @@
+type BittorrentQuery {
+  clients: [BittorrentClientInfo!]!
+}
+
+type BittorrentMutation {
+  sendTorrents(input: BittorrentSendInput!): BittorrentSendResult!
+  testClient(clientId: String!): BittorrentTestResult!
+}
+
+type BittorrentClientInfo {
+  id: String!
+  name: String!
+  enabled: Boolean!
+  configured: Boolean!
+  url: String!
+  defaultCategory: String!
+  defaultSavePath: String!
+  defaultPaused: Boolean!
+}
+
+type BittorrentSendItemResult {
+  infoHash: Hash20!
+  ok: Boolean!
+  error: String
+}
+
+type BittorrentSendResult {
+  client: String!
+  sent: Int!
+  failed: Int!
+  items: [BittorrentSendItemResult!]!
+}
+
+type BittorrentTestResult {
+  ok: Boolean!
+  version: String!
+  error: String
+}
+
+input BittorrentSendInput {
+  clientId: String!
+  infoHashes: [Hash20!]!
+  category: String
+  savePath: String
+  paused: Boolean
+}

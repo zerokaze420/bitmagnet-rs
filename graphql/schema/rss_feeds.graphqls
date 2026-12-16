@@ -1,0 +1,88 @@
+type RssFeedQuery {
+  list: RssFeedListResult!
+}
+
+type RssFeedListResult {
+  items: [RssFeed!]!
+}
+
+type RssFeedMutation {
+  create(input: RssFeedCreateInput!): RssFeed!
+  update(input: RssFeedUpdateInput!): RssFeed!
+  delete(id: ID!): Void
+  pollNow(id: ID!): RssFeedPollResult!
+  testUrl(input: RssFeedTestUrlInput!): RssFeedTestResult!
+}
+
+type RssFeed {
+  id: ID!
+  name: String!
+  url: String!
+  sourceKey: String!
+  enabled: Boolean!
+  pollIntervalSeconds: Int!
+  fetchMetadata: Boolean!
+  defaultContentType: String
+  defaultTags: [String!]!
+  headerKeys: [String!]!
+  hasHeaders: Boolean!
+  lastPolledAt: DateTime
+  lastError: String
+  lastItemCount: Int!
+  totalImported: Int!
+  createdAt: DateTime!
+  updatedAt: DateTime!
+}
+
+type RssFeedPollResult {
+  feed: RssFeed!
+  itemsFound: Int!
+  imported: Int!
+  failed: Int!
+  metadataPending: Int!
+  error: String
+}
+
+type RssFeedTestResult {
+  ok: Boolean!
+  itemsFound: Int!
+  sampleTitles: [String!]!
+  error: String
+}
+
+input RssFeedHeaderInput {
+  key: String!
+  value: String!
+}
+
+input RssFeedCreateInput {
+  name: String!
+  url: String!
+  sourceKey: String
+  enabled: Boolean
+  pollIntervalSeconds: Int
+  fetchMetadata: Boolean
+  defaultContentType: String
+  defaultTags: [String!]
+  headers: [RssFeedHeaderInput!]
+}
+
+input RssFeedUpdateInput {
+  id: ID!
+  name: String
+  url: String
+  sourceKey: String
+  enabled: Boolean
+  pollIntervalSeconds: Int
+  fetchMetadata: Boolean
+  defaultContentType: String
+  clearContentType: Boolean
+  defaultTags: [String!]
+  headers: [RssFeedHeaderInput!]
+  clearHeaders: Boolean
+}
+
+input RssFeedTestUrlInput {
+  url: String!
+  headers: [RssFeedHeaderInput!]
+}

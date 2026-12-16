@@ -1,0 +1,86 @@
+enum AuthRole {
+  read_only
+  admin
+}
+
+type AuthStatus {
+  enabled: Boolean!
+  allowAnonymousRead: Boolean!
+  hasUsers: Boolean!
+  proxyEnabled: Boolean!
+}
+
+type AuthUser {
+  id: ID!
+  username: String!
+  role: AuthRole!
+  enabled: Boolean!
+  createdAt: DateTime!
+  updatedAt: DateTime!
+}
+
+type AuthAPIKey {
+  id: ID!
+  userId: ID!
+  username: String!
+  name: String!
+  keyPrefix: String!
+  role: AuthRole!
+  lastUsedAt: DateTime
+  expiresAt: DateTime
+  createdAt: DateTime!
+}
+
+type AuthMe {
+  authenticated: Boolean!
+  authMethod: String!
+  role: String!
+  username: String!
+  user: AuthUser
+}
+
+type AuthLoginResult {
+  token: String!
+  user: AuthUser!
+}
+
+type AuthCreateAPIKeyResult {
+  apiKey: AuthAPIKey!
+  token: String!
+}
+
+type AuthQuery {
+  status: AuthStatus!
+  me: AuthMe!
+  users: [AuthUser!]!
+  apiKeys(allUsers: Boolean): [AuthAPIKey!]!
+}
+
+input AuthCreateUserInput {
+  username: String!
+  password: String!
+  role: AuthRole!
+}
+
+input AuthUpdateUserInput {
+  id: ID!
+  role: AuthRole
+  enabled: Boolean
+}
+
+input AuthCreateAPIKeyInput {
+  name: String!
+  role: AuthRole!
+  expiresAt: DateTime
+}
+
+type AuthMutation {
+  setupInitialAdmin(username: String!, password: String!): AuthLoginResult!
+  login(username: String!, password: String!): AuthLoginResult!
+  createUser(input: AuthCreateUserInput!): AuthUser!
+  updateUser(input: AuthUpdateUserInput!): AuthUser!
+  deleteUser(id: ID!): Void
+  changePassword(currentPassword: String!, newPassword: String!): Void
+  createAPIKey(input: AuthCreateAPIKeyInput!): AuthCreateAPIKeyResult!
+  deleteAPIKey(id: ID!): Void
+}
