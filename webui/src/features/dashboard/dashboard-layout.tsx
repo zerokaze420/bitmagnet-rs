@@ -75,7 +75,7 @@ export function DashboardLayout({ children }: { children: ReactNode }) {
             className={cn(
               "flex items-center gap-2.5 rounded-md px-3 py-2 text-sm transition-colors",
               active
-                ? "bg-primary/10 font-semibold text-primary"
+                ? "bg-muted font-medium text-foreground"
                 : "text-muted-foreground hover:bg-accent hover:text-foreground",
             )}
           >
@@ -88,7 +88,7 @@ export function DashboardLayout({ children }: { children: ReactNode }) {
   );
 
   return (
-    <div className="flex min-h-[calc(100vh-3.5rem)]">
+    <div className="flex min-h-screen">
       {sidebarOpen ? (
         <aside className="hidden w-56 shrink-0 border-r bg-card/40 p-3 md:block">
           {renderLinks()}

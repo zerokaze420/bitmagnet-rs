@@ -431,7 +431,7 @@ export function TorrentsSearchPage() {
   };
 
   return (
-    <div className="flex min-h-[calc(100vh-3.5rem)]">
+    <div className="flex min-h-screen">
       {/* Desktop Sidebar */}
       {sidebarOpen ? (
         <aside className="hidden w-64 shrink-0 border-r bg-card/40 p-3 lg:block">

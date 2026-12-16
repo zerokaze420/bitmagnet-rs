@@ -280,10 +280,14 @@ async fn graphql_post(State(state): State<AppState>, headers: HeaderMap, body: B
 
     if lower.contains("listsources")
         || lower.contains("suggesttags")
-        || lower.contains("files(")
-        || lower.contains("queue")
+        || lower.contains("files")
+        || lower.contains("metrics")
     {
-        let mut torrent_map = serde_json::Map::new();
+        let mut torrent_map = data
+            .get("torrent")
+            .and_then(Value::as_object)
+            .cloned()
+            .unwrap_or_default();
         if lower.contains("listsources") {
             let sources: Vec<(String, String)> =
                 sqlx::query_as("SELECT key, name FROM torrent_sources ORDER BY key")
@@ -299,17 +303,134 @@ async fn graphql_post(State(state): State<AppState>, headers: HeaderMap, body: B
         if lower.contains("suggesttags") {
             torrent_map.insert("suggestTags".to_string(), json!({ "suggestions": [] }));
         }
+        if lower.contains("files") {
+            let input = variables
+                .get("input")
+                .cloned()
+                .unwrap_or_else(|| json!({}));
+            let hashes: Vec<String> = input
+                .get("infoHashes")
+                .and_then(Value::as_array)
+                .cloned()
+                .unwrap_or_default()
+                .into_iter()
+                .filter_map(|v| v.as_str().map(str::to_string))
+                .collect();
+            let limit = input
+                .get("limit")
+                .and_then(Value::as_i64)
+                .unwrap_or(10)
+                .clamp(1, 500);
+            let page = input.get("page").and_then(Value::as_i64).unwrap_or(1).max(1);
+            let offset = input
+                .get("offset")
+                .and_then(Value::as_i64)
+                .unwrap_or((page - 1) * limit)
+                .max(0);
+            let bytes: Vec<Vec<u8>> = hashes
+                .iter()
+                .filter_map(|h| hex::decode(h).ok())
+                .collect();
+            let total: i64 = if bytes.is_empty() {
+                0
+            } else {
+                sqlx::query_scalar("SELECT count(*) FROM torrent_files WHERE info_hash = ANY($1)")
+                    .bind(&bytes)
+                    .fetch_one(&state.pool)
+                    .await
+                    .unwrap_or(0)
+            };
+            let rows = if bytes.is_empty() {
+                Vec::new()
+            } else {
+                sqlx::query(
+                    r#"SELECT info_hash, "index", path, size, created_at, updated_at
+                       FROM torrent_files WHERE info_hash = ANY($1)
+                       ORDER BY info_hash, "index" LIMIT $2 OFFSET $3"#,
+                )
+                .bind(&bytes)
+                .bind(limit)
+                .bind(offset)
+                .fetch_all(&state.pool)
+                .await
+                .unwrap_or_default()
+            };
+            let mut items = Vec::new();
+            for row in rows {
+                let info_hash: Vec<u8> = row.try_get("info_hash").unwrap_or_default();
+                let index: i32 = row.try_get("index").unwrap_or(0);
+                let path: String = row.try_get("path").unwrap_or_default();
+                let size: i64 = row.try_get("size").unwrap_or(0);
+                let created_at: DateTime<Utc> =
+                    row.try_get("created_at").unwrap_or_else(|_| Utc::now());
+                let updated_at: DateTime<Utc> =
+                    row.try_get("updated_at").unwrap_or_else(|_| Utc::now());
+                items.push(json!({
+                    "infoHash": hex::encode(info_hash),
+                    "index": index,
+                    "path": path,
+                    "size": size,
+                    "fileType": null,
+                    "createdAt": created_at.to_rfc3339(),
+                    "updatedAt": updated_at.to_rfc3339(),
+                }));
+            }
+            torrent_map.insert(
+                "files".to_string(),
+                json!({
+                    "totalCount": total,
+                    "hasNextPage": offset + limit < total,
+                    "items": items
+                }),
+            );
+        }
+        if lower.contains("metrics") {
+            torrent_map.insert("metrics".to_string(), json!({ "buckets": [] }));
+        }
         if !torrent_map.is_empty() {
             data.insert("torrent".to_string(), Value::Object(torrent_map));
         }
+    }
+
+    if lower.contains("bittorrent") {
+        data.insert(
+            "bittorrent".to_string(),
+            json!({ "clients": [] }),
+        );
+    }
+
+    if lower.contains("rssfeed") {
+        data.insert(
+            "rssFeed".to_string(),
+            json!({ "list": { "items": [] } }),
+        );
+    }
+
+    if lower.contains("prowlarr") {
+        data.insert(
+            "prowlarr".to_string(),
+            json!({ "status": {
+                "enabled": false,
+                "configured": false,
+                "url": "",
+                "pollIntervalSeconds": 300,
+                "syncing": false,
+                "indexers": []
+            } }),
+        );
     }
 
     if lower.contains("queue") {
         data.insert(
             "queue".to_string(),
             json!({
-                "metrics": { "pending": 0, "processed": 0, "failed": 0, "retry": 0 },
-                "jobs": { "totalCount": 0, "items": [], "aggregations": { "status": [] } }
+                "metrics": { "buckets": [] },
+                "jobs": {
+                    "totalCount": 0,
+                    "hasNextPage": false,
+                    "items": [],
+                    "aggregations": { "queue": [], "status": [] }
+                }
             }),
         );
     }
@@ -379,11 +500,24 @@ async fn graphql_search(pool: &PgPool, input: &Value) -> Result<Value, sqlx::Err
         .max(0);
     let mut where_sql = String::from("TRUE");
     let mut bind_query: Option<String> = None;
+    let mut bind_hashes: Option<Vec<Vec<u8>>> = None;
     if !query_string.trim().is_empty() {
         where_sql.push_str(
             " AND (t.name ILIKE '%' || $1 || '%' OR tc.tsv @@ plainto_tsquery('simple', $1))",
         );
         bind_query = Some(query_string.clone());
+    }
+    if let Some(arr) = input.get("infoHashes").and_then(Value::as_array) {
+        let hashes: Vec<Vec<u8>> = arr
+            .iter()
+            .filter_map(|v| v.as_str())
+            .filter_map(|h| hex::decode(h).ok())
+            .collect();
+        if !hashes.is_empty() {
+            let idx = if bind_query.is_some() { 2 } else { 1 };
+            where_sql.push_str(&format!(" AND tc.info_hash = ANY(${idx})"));
+            bind_hashes = Some(hashes);
+        }
     }
     let count_sql = format!(
         "SELECT count(*) FROM torrent_contents tc JOIN torrents t ON t.info_hash = tc.info_hash WHERE {where_sql}"
@@ -392,7 +526,11 @@ async fn graphql_search(pool: &PgPool, input: &Value) -> Result<Value, sqlx::Err
     if let Some(q) = &bind_query {
         count_q = count_q.bind(q);
     }
+    if let Some(hashes) = &bind_hashes {
+        count_q = count_q.bind(hashes);
+    }
     let total_count = count_q.fetch_one(pool).await.unwrap_or(0);
+    let bind_count = bind_query.is_some() as usize + bind_hashes.is_some() as usize;
     let sql = format!(
         "SELECT t.info_hash, t.name, t.size, t.files_status::text AS files_status, t.files_count, t.created_at, t.updated_at,
                 tc.content_type, tc.video_resolution, tc.video_source, tc.video_codec,
@@ -402,12 +540,15 @@ async fn graphql_search(pool: &PgPool, input: &Value) -> Result<Value, sqlx::Err
          WHERE {where_sql}
          ORDER BY tc.published_at DESC, t.info_hash DESC
          LIMIT ${np} OFFSET ${nn}",
-        np = if bind_query.is_some() { 2 } else { 1 },
-        nn = if bind_query.is_some() { 3 } else { 2 }
+        np = bind_count + 1,
+        nn = bind_count + 2
     );
     let mut rows_q = sqlx::query(&sql);
     if let Some(q) = &bind_query {
         rows_q = rows_q.bind(q);
+    }
+    if let Some(hashes) = &bind_hashes {
+        rows_q = rows_q.bind(hashes);
     }
     rows_q = rows_q.bind(limit).bind(offset);
     let rows = rows_q.fetch_all(pool).await?;
