@@ -267,6 +267,22 @@ fn size_unit_multiplier(unit: &str) -> u64 {
     }
 }
 
+fn floor_char_boundary(s: &str, mut index: usize) -> usize {
+    index = index.min(s.len());
+    while index > 0 && !s.is_char_boundary(index) {
+        index -= 1;
+    }
+    index
+}
+
+fn ceil_char_boundary(s: &str, mut index: usize) -> usize {
+    index = index.min(s.len());
+    while index < s.len() && !s.is_char_boundary(index) {
+        index += 1;
+    }
+    index
+}
+
 pub fn claimed_size_bait_checker(info: &Info) -> Result<(), BanError> {
     let actual_size = non_padding_total_size(info);
     if actual_size <= 0 {
@@ -277,8 +293,8 @@ pub fn claimed_size_bait_checker(info: &Info) -> Result<(), BanError> {
         let Some(whole) = cap.get(0) else { continue };
         let Some(num_m) = cap.get(1) else { continue };
         let Some(unit_m) = cap.get(2) else { continue };
-        let prefix_start = whole.start().saturating_sub(16);
-        let suffix_end = (whole.end() + 16).min(name.len());
+        let prefix_start = floor_char_boundary(name, whole.start().saturating_sub(16));
+        let suffix_end = ceil_char_boundary(name, (whole.end() + 16).min(name.len()));
         if hardware_spec_context_regex().is_match(&name[prefix_start..num_m.start()])
             || hardware_spec_context_regex().is_match(&name[unit_m.end()..suffix_end])
         {
@@ -475,4 +491,27 @@ mod tests {
                 .is_ok()
         );
     }
+    #[test]
+    fn claimed_size_bait_checker_handles_utf8_boundaries() {
+        assert_eq!(
+            claimed_size_bait_checker(&info("妻妻妻妻妻妻妻妻.4.5GB.mkv", 500_000)),
+            Err(BanError::ClaimedSizeBait)
+        );
+        assert_eq!(
+            claimed_size_bait_checker(&info(
+                "Some.Movie.2025.1080p.4.5GB.妻妻妻妻妻妻妻妻.mkv",
+                500_000
+            )),
+            Err(BanError::ClaimedSizeBait)
+        );
+        assert!(
+            claimed_size_bait_checker(&info("妻妻妻妻妻妻妻妻.VRAM.4.5GB.mkv", 500_000)).is_ok()
+        );
+        assert!(claimed_size_bait_checker(&info(
+            "Some.Movie.4.5GB.RAM.妻妻妻妻妻妻妻妻.mkv",
+            500_000
+        ))
+        .is_ok());
+    }
+
 }

@@ -1295,6 +1295,8 @@ mod tests {
                 info_hash,
                 node: None,
                 peers: vec![addr],
+                alt_nodes: Vec::new(),
+                retries: 0,
             },
         )
         .await
