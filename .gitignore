@@ -2,3 +2,4 @@
 .DS_Store
 webui/node_modules
 /dist
+/dist-lpk/

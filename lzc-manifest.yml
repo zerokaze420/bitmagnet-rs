@@ -1,0 +1,46 @@
+usage: |
+  访问地址：https://{{ .S.AppDomain }}
+  bitmagnet-rs 是 bitmagnet-ng 的 Rust 后端实现，提供 DHT 爬虫、搜索与内嵌 React Web UI。
+  首次启动会自动初始化 PostgreSQL 并开始抓取，数据保存在 /lzcapp/var/postgres。
+application:
+  subdomain: bitmagnet-rs
+  background_task: true
+  routes:
+    - /=http://bitmagnet:3333/
+services:
+  bitmagnet:
+    image: docker.io/erfu81856/bitmagnet-rs:0.1.1
+    environment:
+      - DATABASE_URL=postgres://postgres:postgres@postgres:5432/bitmagnet?sslmode=disable
+      - RUST_LOG=info
+    command: worker run --all
+    depends_on:
+      - postgres
+    binds:
+      - /lzcapp/var/bitmagnet:/home/bitmagnet/.config/bitmagnet
+    healthcheck:
+      test:
+        - CMD
+        - /usr/bin/bitmagnet
+        - healthcheck
+      interval: 30s
+      timeout: 5s
+      retries: 5
+      start_period: 30s
+  postgres:
+    image: docker.io/library/postgres:16-alpine
+    environment:
+      - POSTGRES_PASSWORD=postgres
+      - POSTGRES_DB=bitmagnet
+      - PGUSER=postgres
+    shm_size: 1g
+    binds:
+      - /lzcapp/var/postgres:/var/lib/postgresql/data
+    healthcheck:
+      test:
+        - CMD-SHELL
+        - pg_isready -U postgres -d bitmagnet
+      interval: 10s
+      timeout: 5s
+      retries: 12
+      start_period: 20s

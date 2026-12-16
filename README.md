@@ -1,54 +1,52 @@
 # bitmagnet-rs
 
-Rust port of the bitmagnet-ng backend: dual-stack DHT crawler, BEP 9 metadata fetcher,
-BEP 33 scrape, classifier, PostgreSQL storage, HTTP API, GraphQL, Torznab and embedded React Web UI.
+Rust 版 bitmagnet-ng 后端：DHT 爬虫、BEP 9 元数据抓取、BEP 33 scrape、内容分类、PostgreSQL 存储、Torznab/GraphQL/HTTP API，以及内嵌 React Web UI。
 
-## Features
+## 功能
 
-- DHT protocol: BEP 5 / 32 / 33 / 43 / 44 / 51 fields, Kademlia routing table, responder and client
-- BEP 9 `ut_metadata` requester with concurrent peer racing and failed-peer cache
-- Pre-persistence metadata filtering (deceptive executables, size bait, invalid UTF-8)
-- PostgreSQL schema compatible with bitmagnet-ng migrations (goose-style version table)
-- Content classifier and `torrent_contents` persistence
-- HTTP server: `/status`, `/metrics`, `/graphql`, `/torznab/api`, `/import`, `/webui`
-- Embedded React Web UI built from `webui/` into `webui/dist` and compiled into the binary
+- DHT BEP 5/32/33/51、路由表、responder/client、元数据并发竞速与过滤
+- PostgreSQL 迁移兼容 bitmagnet-ng（goose 风格版本表）
+- 分类器、`torrent_contents` 入库、blocking manager
+- `/status`、`/metrics`、`/graphql`、`/torznab/api`、`/import`、`/webui`
+- LPK V2 懒猫微服应用配置与内嵌镜像
 
-## Build
+## 构建
 
 ```bash
-# Optional: rebuild the Web UI (requires Bun)
-cd webui
-bun install --frozen-lockfile
-bun run build
+# Web UI（产物进入 webui/dist 并嵌入二进制）
+cd webui && bun install --frozen-lockfile && bun run build && cd ..
 
-# Build release binary with embedded Web UI
+# Release 二进制
 cargo build --release
+cp target/release/bitmagnet dist/bitmagnet-linux-amd64
 ```
 
-## Run
+## 运行
 
 ```bash
-# DHT node only
-cargo run --release -- dht --listen 0.0.0.0:3334
-
-# Crawl and persist to PostgreSQL
-cargo run --release -- crawl --database-url "postgres://bitmagnet:bitmagnet@localhost:5432/bitmagnet?sslmode=disable"
-
-# Drop-in worker entrypoint (HTTP + DHT crawler)
-DATABASE_URL="postgres://bitmagnet:bitmagnet@localhost:5432/bitmagnet?sslmode=disable" \
-  cargo run --release -- worker run --keys=http_server,dht_crawler
+cargo run --release -- worker run --keys=http_server,dht_crawler \
+  --database-url "postgres://bitmagnet:bitmagnet@localhost:5432/bitmagnet?sslmode=disable"
 ```
 
-Open `http://localhost:3333/webui/`.
+打开 `http://localhost:3333/webui/`。
 
-## Docker
+## 懒猫微服 LPK
 
 ```bash
-docker build -t bitmagnet-rs .
-docker run --rm -p 3333:3333 -p 3334:3334/udp -e DATABASE_URL="postgres://..." bitmagnet-rs
+lzc-cli project release -f lzc-build.yml -o dist-lpk/application.lpk
+lzc-cli lpk install dist-lpk/application.lpk --apk n
 ```
 
-## Test
+已发布镜像：`docker.io/erfu81856/bitmagnet-rs:0.1.1`，数据库使用官方镜像 `postgres:16-alpine`。安装后访问 `https://bitmagnet-rs.<微服域名>`。
+
+## 自动发布镜像
+
+推送 `main` 或 `v*.*.*` 标签时，GitHub Actions 自动构建并推送 GHCR 镜像：
+
+- `ghcr.io/zerokaze420/bitmagnet-rs:latest`
+- `ghcr.io/zerokaze420/bitmagnet-rs:<version>`
+
+## 测试
 
 ```bash
 cargo test
@@ -56,4 +54,4 @@ cargo test
 
 ## License
 
-MIT. Derived from [bitmagnet-ng](https://github.com/bitmagnet-ng/bitmagnet-ng) / upstream bitmagnet.
+MIT. 基于 [bitmagnet-ng](https://github.com/bitmagnet-ng/bitmagnet-ng) / 上游 bitmagnet。

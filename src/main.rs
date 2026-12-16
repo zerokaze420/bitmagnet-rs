@@ -40,6 +40,11 @@ enum Command {
         #[command(subcommand)]
         command: WorkerCommand,
     },
+    /// Container healthcheck against the local HTTP server
+    Healthcheck {
+        #[arg(long, default_value = "127.0.0.1:3333")]
+        addr: SocketAddr,
+    },
 }
 
 #[derive(Args, Clone)]
@@ -152,6 +157,13 @@ async fn main() {
                 std::process::exit(1);
             }
         }
+        Some(Command::Healthcheck { addr }) => match run_healthcheck(addr) {
+            Ok(()) => {}
+            Err(err) => {
+                eprintln!("healthcheck failed: {err}");
+                std::process::exit(1);
+            }
+        },
         Some(Command::Worker { command }) => match command {
             WorkerCommand::List => {
                 println!("http_server");
@@ -367,4 +379,24 @@ async fn flush_batch(
         return Ok(0);
     }
     Ok(persist_discovered_torrents(pool, &items, save_pieces, save_files_threshold).await?)
+}
+
+fn run_healthcheck(addr: SocketAddr) -> std::io::Result<()> {
+    use std::io::{Read, Write};
+    use std::net::TcpStream;
+    use std::time::Duration;
+    let mut stream = TcpStream::connect_timeout(&addr, Duration::from_secs(3))?;
+    stream.set_read_timeout(Some(Duration::from_secs(3)))?;
+    stream.set_write_timeout(Some(Duration::from_secs(3)))?;
+    stream.write_all(b"GET /status HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")?;
+    let mut response = String::new();
+    stream.read_to_string(&mut response)?;
+    if response.starts_with("HTTP/1.1 200") || response.starts_with("HTTP/1.0 200") {
+        Ok(())
+    } else {
+        Err(std::io::Error::other(format!(
+            "unexpected status response: {}",
+            response.lines().next().unwrap_or_default()
+        )))
+    }
 }

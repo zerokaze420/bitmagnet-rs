@@ -8,7 +8,7 @@ RUN bun run build
 FROM rust:1.98-alpine3.24 AS build
 RUN apk add --no-cache musl-dev gcc g++
 WORKDIR /src
-COPY Cargo.toml build.rs ./
+COPY Cargo.toml Cargo.lock build.rs ./
 COPY src ./src
 COPY migrations ./migrations
 COPY graphql ./graphql

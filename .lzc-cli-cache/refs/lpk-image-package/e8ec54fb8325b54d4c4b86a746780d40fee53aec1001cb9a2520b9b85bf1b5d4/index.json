@@ -1,0 +1,13 @@
+{
+  "schemaVersion": 2,
+  "manifests": [
+    {
+      "mediaType": "application/vnd.oci.image.manifest.v1+json",
+      "digest": "sha256:5ad6b7767a5c177c9d1570d4893168a82da5c1abc7ce41c1a2fe3e2bb02be59a",
+      "size": 877,
+      "annotations": {
+        "org.opencontainers.image.ref.name": "bitmagnet"
+      }
+    }
+  ]
+}

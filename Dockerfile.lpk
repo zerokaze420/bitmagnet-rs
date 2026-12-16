@@ -1,0 +1,10 @@
+FROM debian:trixie-slim
+RUN mkdir -p /home/bitmagnet/.config/bitmagnet /home/bitmagnet/.local/share/bitmagnet
+COPY dist/bitmagnet-linux-amd64 /usr/bin/bitmagnet
+RUN chmod +x /usr/bin/bitmagnet
+ENV HOME=/home/bitmagnet
+ENV RUST_LOG=info
+EXPOSE 3333
+HEALTHCHECK --interval=30s --timeout=5s --start-period=20s --retries=3 \
+    CMD ["/usr/bin/bitmagnet", "healthcheck"]
+ENTRYPOINT ["bitmagnet"]

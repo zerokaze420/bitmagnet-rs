@@ -872,7 +872,12 @@ pub async fn serve(
         webui_dir: config.webui_dir,
     };
     let router = build_router(state);
-    let listener = tokio::net::TcpListener::bind(&config.local_address).await?;
+    let bind_addr = if config.local_address.starts_with(':') {
+        format!("0.0.0.0{}", config.local_address)
+    } else {
+        config.local_address.clone()
+    };
+    let listener = tokio::net::TcpListener::bind(&bind_addr).await?;
     tracing::info!(addr = %listener.local_addr().unwrap_or_else(|_| "unknown".parse().unwrap()), "HTTP server listening");
     axum::serve(listener, router)
         .with_graceful_shutdown(async move {
