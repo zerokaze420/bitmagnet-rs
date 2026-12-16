@@ -9,6 +9,66 @@ Rust port of the bitmagnet-ng backend: DHT crawler, BEP 9 metadata fetching, Pos
 - [优化历程与测试脚本（简体中文）](./optimization-history.md) — 优化里程碑、无效/回退方向、bench/观测脚本用法
 - [Optimization History & Benchmark Scripts (English)](./optimization-history.en.md) — optimization milestones, ineffective/rollback directions, bench and observation script usage
 
+<style>
+.chart-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(320px,1fr));gap:16px;margin:20px 0}
+.chart-card{background:#0b1220;border:1px solid #26344a;border-radius:12px;padding:14px 14px 10px;box-shadow:0 8px 24px rgba(0,0,0,.28)}
+.chart-card.wide{grid-column:1/-1}
+.chart-card h3{margin:0 0 10px;color:#e2e8f0;font-size:15px;font-weight:600}
+.chart-box{position:relative;height:320px;width:100%}
+.chart-note{color:#94a3b8;font-size:12px;margin:8px 8px 0 0}
+@media(max-width:640px){.chart-box{height:260px}}
+</style>
+## 可视化总览 / Charts
+
+<div class="chart-grid" markdown="0">
+  <div class="chart-card wide">
+    <h3>优化里程碑 / Optimization milestones (torrents/s)</h3>
+    <div class="chart-box"><canvas id="indexMilestoneChart"></canvas></div>
+    <p class="chart-note">2.16 → 32.95 torrents/s on 1 vCPU / 512 MiB; details in benchmark docs.</p>
+  </div>
+  <div class="chart-card wide">
+    <h3>660s 长跑修复前后 / 660s long-run before vs after (torrents/s)</h3>
+    <div class="chart-box"><canvas id="indexLongrunChart"></canvas></div>
+    <p class="chart-note">Before fix fell to 7.4 torrents/s; after fix stayed at 22–28 torrents/s.</p>
+  </div>
+</div>
+<script src="https://cdn.jsdelivr.net/npm/chart.js"></script>
+<script>
+(function () {
+  Chart.defaults.color = '#cbd5e1';
+  Chart.defaults.borderColor = 'rgba(148,163,184,0.16)';
+  const grid = 'rgba(148,163,184,0.16)';
+  const text = '#cbd5e1';
+  new Chart(document.getElementById('indexMilestoneChart'), {
+    type: 'line',
+    data: {
+      labels: ['2.16 original','5.74 send_hash/concurrency','6.18 sample semaphore/dedup','13.44 full concurrency','17.00 concurrency 850','17.45 peer filter','19.61 cache/sample/NODES_K320','23.87 metadata retry','28.13 UDP rcvbuf 8MB','31.25 NODES_K640','32.95 120s run'],
+      datasets: [{ label: 'torrents/s', data: [2.16,5.74,6.18,13.44,17.00,17.45,19.61,23.87,28.13,31.25,32.95], borderColor: '#38bdf8', backgroundColor: 'rgba(56,189,248,0.18)', pointBackgroundColor: '#38bdf8', pointRadius: 4, tension: 0.25, fill: false }]
+    },
+    options: {
+      responsive: true, maintainAspectRatio: false,
+      plugins: { legend: { labels: { color: text } }, tooltip: { callbacks: { label: function (ctx) { return ctx.parsed.y.toFixed(2) + ' torrents/s'; } } } },
+      scales: { x: { ticks: { color: text, maxRotation: 45 }, grid: { color: grid } }, y: { beginAtZero: true, title: { display: true, text: 'torrents/s', color: text }, ticks: { color: text }, grid: { color: grid } } }
+    }
+  });
+  new Chart(document.getElementById('indexLongrunChart'), {
+    type: 'line',
+    data: {
+      labels: ['60s','120s','180s','240s','300s','360s','420s','480s','540s','600s'],
+      datasets: [
+        { label: 'Before fix', data: [31.5,33.1,32.0,22.1,19.9,13.2,11.9,11.0,10.0,7.4], borderColor: '#f87171', backgroundColor: 'rgba(248,113,113,0.15)', pointBackgroundColor: '#f87171', pointRadius: 3, tension: 0.25, fill: false },
+        { label: 'After fix', data: [29.8,31.7,38.7,30.6,29.4,27.4,27.3,22.7,23.2,27.7], borderColor: '#34d399', backgroundColor: 'rgba(52,211,153,0.15)', pointBackgroundColor: '#34d399', pointRadius: 3, tension: 0.25, fill: false }
+      ]
+    },
+    options: {
+      responsive: true, maintainAspectRatio: false,
+      plugins: { legend: { labels: { color: text } }, tooltip: { callbacks: { label: function (ctx) { return ctx.dataset.label + ': ' + ctx.parsed.y.toFixed(1) + ' torrents/s'; } } } },
+      scales: { x: { title: { display: true, text: 'Bucket', color: text }, ticks: { color: text }, grid: { color: grid } }, y: { beginAtZero: true, title: { display: true, text: 'torrents/s', color: text }, ticks: { color: text }, grid: { color: grid } } }
+    }
+  });
+})();
+</script>
+
 ## Repository / 仓库
 
 - [GitHub Repository](https://github.com/zerokaze420/bitmagnet-rs)

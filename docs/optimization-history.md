@@ -38,6 +38,84 @@
 
 按分钟分桶的完整前后对比以及外部公开数据对比见 [benchmark.md](./benchmark.md#长跑steady-state测试--660-秒)。
 
+<style>
+.chart-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(320px,1fr));gap:16px;margin:20px 0}
+.chart-card{background:#0b1220;border:1px solid #26344a;border-radius:12px;padding:14px 14px 10px;box-shadow:0 8px 24px rgba(0,0,0,.28)}
+.chart-card.wide{grid-column:1/-1}
+.chart-card h3{margin:0 0 10px;color:#e2e8f0;font-size:15px;font-weight:600}
+.chart-box{position:relative;height:320px;width:100%}
+.chart-box.tall{height:360px}
+.chart-note{color:#94a3b8;font-size:12px;margin:8px 0 0}
+@media(max-width:640px){.chart-box{height:260px}.chart-box.tall{height:320px}}
+</style>
+
+## 优化里程碑图表
+
+<div class="chart-grid" markdown="0">
+  <div class="chart-card wide">
+    <h3>优化里程碑：吞吐趋势（torrents/s）</h3>
+    <div class="chart-box"><canvas id="milestoneChart"></canvas></div>
+    <p class="chart-note">11 个优化里程碑，数据与上方表格一致；长跑修复对比见 <a href="./benchmark.md">benchmark.md</a>。</p>
+  </div>
+</div>
+<script src="https://cdn.jsdelivr.net/npm/chart.js"></script>
+<script>
+(function () {
+  Chart.defaults.color = '#cbd5e1';
+  Chart.defaults.borderColor = 'rgba(148,163,184,0.16)';
+  const grid = 'rgba(148,163,184,0.16)';
+  const text = '#cbd5e1';
+  new Chart(document.getElementById('milestoneChart'), {
+    type: 'line',
+    data: {
+      labels: [
+    '2.16 原始版本',
+    '5.74 send_hash 非阻塞+并发扩容',
+    '6.18 采样独立信号量+节点IP去重',
+    '13.44 全链路并发扩展',
+    '17.00 并发850',
+    '17.45 peer过滤+计数',
+    '19.61 缓存排序/采样间隔/NODES_K320',
+    '23.87 metadata重试/去重+回退深度',
+    '28.13 UDP 接收缓冲8MB',
+    '31.25 NODES_K 640',
+    '32.95 采样间隔收紧，120s 实测'
+      ],
+      datasets: [{
+        label: 'torrents/s',
+        data: [2.16, 5.74, 6.18, 13.44, 17.00, 17.45, 19.61, 23.87, 28.13, 31.25, 32.95],
+        borderColor: '#38bdf8',
+        backgroundColor: 'rgba(56,189,248,0.18)',
+        pointBackgroundColor: '#38bdf8',
+        pointRadius: 4,
+        pointHoverRadius: 6,
+        tension: 0.25,
+        fill: false
+      }]
+    },
+    options: {
+      responsive: true,
+      maintainAspectRatio: false,
+      plugins: {
+        legend: { labels: { color: text } },
+        tooltip: {
+          callbacks: { label: function (ctx) { return ctx.parsed.y.toFixed(2) + ' torrents/s'; } }
+        }
+      },
+      scales: {
+        x: { ticks: { color: text, maxRotation: 45, minRotation: 0 }, grid: { color: grid } },
+        y: {
+          beginAtZero: true,
+          title: { display: true, text: 'torrents/s', color: text },
+          ticks: { color: text },
+          grid: { color: grid }
+        }
+      }
+    }
+  });
+})();
+</script>
+
 ## 无效与回退方向
 
 以下方向在迭代中已被验证收益有限或会引入负收益，不建议回退到这些做法：

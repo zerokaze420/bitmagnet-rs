@@ -114,6 +114,200 @@ Key fixes:
 - Discovery flow: check whether KTable can accept a node before writing to the seen cache, so rejected nodes do not poison deduplication.
 - Sampling backpressure: reduce the sample batch from **60 → 10** when queues become shallow.
 
+<style>
+.chart-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(320px,1fr));gap:16px;margin:20px 0}
+.chart-card{background:#0b1220;border:1px solid #26344a;border-radius:12px;padding:14px 14px 10px;box-shadow:0 8px 24px rgba(0,0,0,.28)}
+.chart-card.wide{grid-column:1/-1}
+.chart-card h3{margin:0 0 10px;color:#e2e8f0;font-size:15px;font-weight:600}
+.chart-box{position:relative;height:320px;width:100%}
+.chart-box.tall{height:360px}
+.chart-note{color:#94a3b8;font-size:12px;margin:8px 0 0}
+@media(max-width:640px){.chart-box{height:260px}.chart-box.tall{height:320px}}
+</style>
+
+## Performance Charts
+
+<div class="chart-grid" markdown="0">
+  <div class="chart-card wide">
+    <h3>Optimization milestones: throughput trend (torrents/s)</h3>
+    <div class="chart-box"><canvas id="milestoneChart"></canvas></div>
+    <p class="chart-note">Real-DHT runs on the same 1C/512M remote host; labels and values match the table above.</p>
+  </div>
+  <div class="chart-card wide">
+    <h3>660s long-run: before vs after fix (torrents/s)</h3>
+    <div class="chart-box"><canvas id="longrunChart"></canvas></div>
+    <p class="chart-note">Before fix fell to 7.4 torrents/s; after fix stayed at 22–28 torrents/s in the final buckets.</p>
+  </div>
+  <div class="chart-card wide">
+    <h3>Public data comparison (torrents/s, log scale)</h3>
+    <div class="chart-box tall"><canvas id="publicCompareChart"></canvas></div>
+    <p class="chart-note">Hardware, network, and counting methodology differ; compare magnitudes only.</p>
+  </div>
+</div>
+<script src="https://cdn.jsdelivr.net/npm/chart.js"></script>
+<script>
+(function () {
+  Chart.defaults.color = '#cbd5e1';
+  Chart.defaults.borderColor = 'rgba(148,163,184,0.16)';
+  const grid = 'rgba(148,163,184,0.16)';
+  const text = '#cbd5e1';
+  new Chart(document.getElementById('milestoneChart'), {
+    type: 'line',
+    data: {
+      labels: [
+    '2.16 Original version',
+    '5.74 Non-blocking send_hash + concurrency scaling',
+    '6.18 Dedicated sample semaphore + node IP dedup',
+    '13.44 End-to-end concurrency scaling',
+    '17.00 Concurrency 850',
+    '17.45 Peer filtering + counters',
+    '19.61 Cache pruning / sample interval / NODES_K 320',
+    '23.87 Metadata retry / dedup + fallback depth',
+    '28.13 UDP receive buffer 8 MB',
+    '31.25 NODES_K 640',
+    '32.95 Tighter sample interval, 120s run'
+      ],
+      datasets: [{
+        label: 'torrents/s',
+        data: [2.16, 5.74, 6.18, 13.44, 17.00, 17.45, 19.61, 23.87, 28.13, 31.25, 32.95],
+        borderColor: '#38bdf8',
+        backgroundColor: 'rgba(56,189,248,0.18)',
+        pointBackgroundColor: '#38bdf8',
+        pointRadius: 4,
+        pointHoverRadius: 6,
+        tension: 0.25,
+        fill: false
+      }]
+    },
+    options: {
+      responsive: true,
+      maintainAspectRatio: false,
+      plugins: {
+        legend: { labels: { color: text } },
+        tooltip: {
+          callbacks: { label: function (ctx) { return ctx.parsed.y.toFixed(2) + ' torrents/s'; } }
+        }
+      },
+      scales: {
+        x: { ticks: { color: text, maxRotation: 45, minRotation: 0 }, grid: { color: grid } },
+        y: {
+          beginAtZero: true,
+          title: { display: true, text: 'torrents/s', color: text },
+          ticks: { color: text },
+          grid: { color: grid }
+        }
+      }
+    }
+  });
+})();
+</script>
+<script>
+(function () {
+  if (typeof Chart === 'undefined') return;
+  Chart.defaults.color = '#cbd5e1';
+  Chart.defaults.borderColor = 'rgba(148,163,184,0.16)';
+  const grid = 'rgba(148,163,184,0.16)';
+  const text = '#cbd5e1';
+  new Chart(document.getElementById('longrunChart'), {
+    type: 'line',
+    data: {
+      labels: ['60s', '120s', '180s', '240s', '300s', '360s', '420s', '480s', '540s', '600s'],
+      datasets: [
+        {
+          label: 'Before fix (baseline)',
+          data: [31.5, 33.1, 32.0, 22.1, 19.9, 13.2, 11.9, 11.0, 10.0, 7.4],
+          borderColor: '#f87171',
+          backgroundColor: 'rgba(248,113,113,0.15)',
+          pointBackgroundColor: '#f87171',
+          pointRadius: 3,
+          tension: 0.25,
+          fill: false
+        },
+        {
+          label: 'After fix (0b93702)',
+          data: [29.8, 31.7, 38.7, 30.6, 29.4, 27.4, 27.3, 22.7, 23.2, 27.7],
+          borderColor: '#34d399',
+          backgroundColor: 'rgba(52,211,153,0.15)',
+          pointBackgroundColor: '#34d399',
+          pointRadius: 3,
+          tension: 0.25,
+          fill: false
+        }
+      ]
+    },
+    options: {
+      responsive: true,
+      maintainAspectRatio: false,
+      plugins: {
+        legend: { labels: { color: text } },
+        tooltip: {
+          callbacks: { label: function (ctx) { return ctx.dataset.label + ': ' + ctx.parsed.y.toFixed(1) + ' torrents/s'; } }
+        }
+      },
+      scales: {
+        x: { title: { display: true, text: 'Bucket', color: text }, ticks: { color: text }, grid: { color: grid } },
+        y: {
+          beginAtZero: true,
+          title: { display: true, text: 'torrents/s', color: text },
+          ticks: { color: text },
+          grid: { color: grid }
+        }
+      }
+    }
+  });
+})();
+</script>
+<script>
+(function () {
+  if (typeof Chart === 'undefined') return;
+  Chart.defaults.color = '#cbd5e1';
+  Chart.defaults.borderColor = 'rgba(148,163,184,0.16)';
+  const grid = 'rgba(148,163,184,0.16)';
+  const text = '#cbd5e1';
+  const colors = ['#38bdf8', '#60a5fa', '#93c5fd', '#818cf8', '#a78bfa', '#f472b6', '#34d399'];
+  new Chart(document.getElementById('publicCompareChart'), {
+    type: 'bar',
+    data: {
+      labels: [
+      'bitmagnet FAQ upper bound (1,000/min)',
+      'bitmagnet author (5k/hour)',
+      'HN community (1–2/s, midpoint)',
+      'Reddit r/homelab (2M/week)',
+      'MagnetDB (5.75 years)',
+      'IEEE Sybil (32,768 nodes)',
+      'bitmagnet-rs 120s run (32.95)'
+      ],
+      datasets: [{
+        label: 'torrents/s (log scale)',
+        data: [16.7, 1.4, 1.5, 3.3, 0.16, 13.5, 32.95],
+        backgroundColor: colors,
+        borderRadius: 5
+      }]
+    },
+    options: {
+      indexAxis: 'y',
+      responsive: true,
+      maintainAspectRatio: false,
+      plugins: {
+        legend: { labels: { color: text } },
+        tooltip: {
+          callbacks: { label: function (ctx) { return ctx.parsed.x + ' torrents/s'; } }
+        }
+      },
+      scales: {
+        x: {
+          type: 'logarithmic',
+          title: { display: true, text: 'torrents/s (log scale)', color: text },
+          ticks: { color: text },
+          grid: { color: grid }
+        },
+        y: { ticks: { color: text }, grid: { color: grid } }
+      }
+    }
+  });
+})();
+</script>
+
 ## Comparison with public data (including methodology differences)
 
 | Source / approach | Reported data | Rate | Methodology / notes | Link |

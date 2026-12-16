@@ -114,6 +114,200 @@
 - 发现流程：先判断 KTable 是否可接收，再写入 seen 缓存，避免被拒绝节点污染去重集合。
 - 采样背压：队列变浅时采样批次从 **60 → 10**。
 
+<style>
+.chart-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(320px,1fr));gap:16px;margin:20px 0}
+.chart-card{background:#0b1220;border:1px solid #26344a;border-radius:12px;padding:14px 14px 10px;box-shadow:0 8px 24px rgba(0,0,0,.28)}
+.chart-card.wide{grid-column:1/-1}
+.chart-card h3{margin:0 0 10px;color:#e2e8f0;font-size:15px;font-weight:600}
+.chart-box{position:relative;height:320px;width:100%}
+.chart-box.tall{height:360px}
+.chart-note{color:#94a3b8;font-size:12px;margin:8px 0 0}
+@media(max-width:640px){.chart-box{height:260px}.chart-box.tall{height:320px}}
+</style>
+
+## 性能图表
+
+<div class="chart-grid" markdown="0">
+  <div class="chart-card wide">
+    <h3>优化里程碑：吞吐趋势（torrents/s）</h3>
+    <div class="chart-box"><canvas id="milestoneChart"></canvas></div>
+    <p class="chart-note">数据来自同一台 1C/512M 远端机的真实 DHT 抓取；里程碑标签与数值对应上方表格。</p>
+  </div>
+  <div class="chart-card wide">
+    <h3>660 秒长跑修复前后对比（torrents/s）</h3>
+    <div class="chart-box"><canvas id="longrunChart"></canvas></div>
+    <p class="chart-note">修复前末段掉到 7.4 条/s；修复后末段保持 22–28 条/s。</p>
+  </div>
+  <div class="chart-card wide">
+    <h3>公开数据对比（torrents/s，对数刻度）</h3>
+    <div class="chart-box tall"><canvas id="publicCompareChart"></canvas></div>
+    <p class="chart-note">不同来源的硬件、网络与统计口径不同，仅作量级参考。</p>
+  </div>
+</div>
+<script src="https://cdn.jsdelivr.net/npm/chart.js"></script>
+<script>
+(function () {
+  Chart.defaults.color = '#cbd5e1';
+  Chart.defaults.borderColor = 'rgba(148,163,184,0.16)';
+  const grid = 'rgba(148,163,184,0.16)';
+  const text = '#cbd5e1';
+  new Chart(document.getElementById('milestoneChart'), {
+    type: 'line',
+    data: {
+      labels: [
+    '2.16 原始版本',
+    '5.74 send_hash 非阻塞+并发扩容',
+    '6.18 采样独立信号量+节点IP去重',
+    '13.44 全链路并发扩展',
+    '17.00 并发850',
+    '17.45 peer过滤+计数',
+    '19.61 缓存排序/采样间隔/NODES_K320',
+    '23.87 metadata重试/去重+回退深度',
+    '28.13 UDP 接收缓冲8MB',
+    '31.25 NODES_K 640',
+    '32.95 采样间隔收紧，120s 实测'
+      ],
+      datasets: [{
+        label: 'torrents/s',
+        data: [2.16, 5.74, 6.18, 13.44, 17.00, 17.45, 19.61, 23.87, 28.13, 31.25, 32.95],
+        borderColor: '#38bdf8',
+        backgroundColor: 'rgba(56,189,248,0.18)',
+        pointBackgroundColor: '#38bdf8',
+        pointRadius: 4,
+        pointHoverRadius: 6,
+        tension: 0.25,
+        fill: false
+      }]
+    },
+    options: {
+      responsive: true,
+      maintainAspectRatio: false,
+      plugins: {
+        legend: { labels: { color: text } },
+        tooltip: {
+          callbacks: { label: function (ctx) { return ctx.parsed.y.toFixed(2) + ' torrents/s'; } }
+        }
+      },
+      scales: {
+        x: { ticks: { color: text, maxRotation: 45, minRotation: 0 }, grid: { color: grid } },
+        y: {
+          beginAtZero: true,
+          title: { display: true, text: 'torrents/s', color: text },
+          ticks: { color: text },
+          grid: { color: grid }
+        }
+      }
+    }
+  });
+})();
+</script>
+<script>
+(function () {
+  if (typeof Chart === 'undefined') return;
+  Chart.defaults.color = '#cbd5e1';
+  Chart.defaults.borderColor = 'rgba(148,163,184,0.16)';
+  const grid = 'rgba(148,163,184,0.16)';
+  const text = '#cbd5e1';
+  new Chart(document.getElementById('longrunChart'), {
+    type: 'line',
+    data: {
+      labels: ['60s', '120s', '180s', '240s', '300s', '360s', '420s', '480s', '540s', '600s'],
+      datasets: [
+        {
+          label: 'Before fix (baseline)',
+          data: [31.5, 33.1, 32.0, 22.1, 19.9, 13.2, 11.9, 11.0, 10.0, 7.4],
+          borderColor: '#f87171',
+          backgroundColor: 'rgba(248,113,113,0.15)',
+          pointBackgroundColor: '#f87171',
+          pointRadius: 3,
+          tension: 0.25,
+          fill: false
+        },
+        {
+          label: 'After fix (0b93702)',
+          data: [29.8, 31.7, 38.7, 30.6, 29.4, 27.4, 27.3, 22.7, 23.2, 27.7],
+          borderColor: '#34d399',
+          backgroundColor: 'rgba(52,211,153,0.15)',
+          pointBackgroundColor: '#34d399',
+          pointRadius: 3,
+          tension: 0.25,
+          fill: false
+        }
+      ]
+    },
+    options: {
+      responsive: true,
+      maintainAspectRatio: false,
+      plugins: {
+        legend: { labels: { color: text } },
+        tooltip: {
+          callbacks: { label: function (ctx) { return ctx.dataset.label + ': ' + ctx.parsed.y.toFixed(1) + ' torrents/s'; } }
+        }
+      },
+      scales: {
+        x: { title: { display: true, text: '时间桶', color: text }, ticks: { color: text }, grid: { color: grid } },
+        y: {
+          beginAtZero: true,
+          title: { display: true, text: 'torrents/s', color: text },
+          ticks: { color: text },
+          grid: { color: grid }
+        }
+      }
+    }
+  });
+})();
+</script>
+<script>
+(function () {
+  if (typeof Chart === 'undefined') return;
+  Chart.defaults.color = '#cbd5e1';
+  Chart.defaults.borderColor = 'rgba(148,163,184,0.16)';
+  const grid = 'rgba(148,163,184,0.16)';
+  const text = '#cbd5e1';
+  const colors = ['#38bdf8', '#60a5fa', '#93c5fd', '#818cf8', '#a78bfa', '#f472b6', '#34d399'];
+  new Chart(document.getElementById('publicCompareChart'), {
+    type: 'bar',
+    data: {
+      labels: [
+      'bitmagnet FAQ 上限 (1,000 条/分)',
+      'bitmagnet 作者 (5k/hour)',
+      'HN 社区 (1–2/s，中值)',
+      'Reddit r/homelab (200万/周)',
+      'MagnetDB (5.75年)',
+      'IEEE Sybil (32,768节点)',
+      '本机 120s 实测 (32.95)'
+      ],
+      datasets: [{
+        label: 'torrents/s（对数刻度）',
+        data: [16.7, 1.4, 1.5, 3.3, 0.16, 13.5, 32.95],
+        backgroundColor: colors,
+        borderRadius: 5
+      }]
+    },
+    options: {
+      indexAxis: 'y',
+      responsive: true,
+      maintainAspectRatio: false,
+      plugins: {
+        legend: { labels: { color: text } },
+        tooltip: {
+          callbacks: { label: function (ctx) { return ctx.parsed.x + ' torrents/s'; } }
+        }
+      },
+      scales: {
+        x: {
+          type: 'logarithmic',
+          title: { display: true, text: 'torrents/s (log scale)', color: text },
+          ticks: { color: text },
+          grid: { color: grid }
+        },
+        y: { ticks: { color: text }, grid: { color: grid } }
+      }
+    }
+  });
+})();
+</script>
+
 ## 与公开数据对比（含口径差异）
 
 | 来源 / 方案 | 公开数据 | 换算速率 | 口径与说明 | 链接 |
