@@ -14,3 +14,7 @@ Rust port of the bitmagnet-ng backend: DHT crawler, BEP 9 metadata fetching, Pos
 - [GitHub Repository](https://github.com/zerokaze420/bitmagnet-rs)
 - [Upstream bitmagnet](https://github.com/bitmagnet-io/bitmagnet)
 - [bitmagnet FAQ](https://bitmagnet.io/faq.html)
+
+---
+
+_docs published to GitHub Pages via GitHub Actions_
