@@ -50,7 +50,7 @@ bitmagnet-bench crawl \
   - `docs/optimization-history.md` 和 `docs/optimization-history.en.md`（中英文同步）
   - 涉及图表时使用现有 Chart.js + 内嵌原始 HTML/`<script>` 模式，并更新 `docs/index.md` 总览。
 - 文档改动必须 commit 并 push 到 `origin/main`，并确认 GitHub Pages workflow 成功部署，保证性能历史可追溯、防止退化。
-- 根目录 `README.md` 与 `README.en.md` 必须保持同步；`docs/*.md` 与 `docs/*.en.md` 必须保持同步。
+- 根目录 `README.md` 与 `README.zh-CN.md` 必须保持同步；`docs/*.md` 与 `docs/*.en.md` 必须保持同步。
 - 在 benchmark 文档的「测试记录 / Benchmark history」总表中追加新行。
 
 ## 5. Commit、测试与回归门槛
