@@ -2,6 +2,11 @@
 
 Rust port of the bitmagnet-ng backend: DHT crawler, BEP 9 metadata fetching, PostgreSQL storage, HTTP/GraphQL/Torznab API, and embedded Web UI.
 
+## 部署与配置 / Deployment & Configuration
+
+- [部署、配置、构建与 LPK（简体中文）](./deployment.md) — Docker Compose、环境变量、源码构建、LPK 打包安装、WebUI/API 入口
+- [Deployment, Configuration, Build & LPK (English)](./deployment.en.md) — Docker Compose, environment variables, source build, LPK packaging/installation, Web UI/API endpoints
+
 ## 性能测试与优化 / Benchmarks & Optimization
 
 - [性能测试（简体中文）](./benchmark.md) — 真实 DHT 测试条件、标准命令、120s、660s 与 5 小时长跑结果、公开数据对比
