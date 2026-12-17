@@ -1,6 +1,6 @@
 [package]
 name = "bitmagnet-rs"
-version = "0.2.9"
+version = "0.2.10"
 edition = "2021"
 license = "MIT"
 description = "Rust port of bitmagnet-ng backend"
