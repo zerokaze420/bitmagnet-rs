@@ -9,7 +9,7 @@ English | [简体中文](./README.zh-CN.md)
 
 Rust port of the bitmagnet-ng backend: DHT crawler, BEP 9 metadata fetching, PostgreSQL storage, Torznab/GraphQL/HTTP API, and an embedded React Web UI.
 
-> **Alpha:** This project is in **Alpha** and has only been **partially validated in production** (alpha, partially validated in production). Protocols, APIs, and configuration may still change; use in production with caution. Online-validation benchmark records live in [docs/benchmark.md](./docs/benchmark.md) and [docs/optimization-history.md](./docs/optimization-history.md).
+> **Alpha:** This project is in **Alpha** and has only been **partially validated in production** (alpha, partially validated in production). Protocols, APIs, and configuration may still change; use in production with caution. Online-validation benchmark records live in [docs/benchmark.en.md](./docs/benchmark.en.md) and [docs/optimization-history.en.md](./docs/optimization-history.en.md).
 
 > **Vibe Coding:** This project is developed with Vibe Coding — mostly written by AI coding agents, with human review, testing, and releases. See [CONTRIBUTING.md](./CONTRIBUTING.md).
 
@@ -19,7 +19,7 @@ Rust port of the bitmagnet-ng backend: DHT crawler, BEP 9 metadata fetching, Pos
 docker compose up -d
 ```
 
-That starts the application, PostgreSQL, and the embedded Web UI/API. For deployment, configuration, source build, LPK packaging, and endpoints, see the [Deployment & Configuration guide](./docs/deployment.md) and the [Docs home](https://zerokaze420.github.io/bitmagnet-rs/).
+That starts the application, PostgreSQL, and the embedded Web UI/API. For deployment, configuration, source build, LPK packaging, and endpoints, see the [Deployment & Configuration guide](./docs/deployment.en.md) and the [Docs home](https://zerokaze420.github.io/bitmagnet-rs/).
 
 ## Links
 
