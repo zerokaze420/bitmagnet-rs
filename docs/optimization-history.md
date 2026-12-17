@@ -29,7 +29,7 @@
 完整实例在长跑约 8–10 分钟后出现掉速；用 `bitmagnet-bench crawl --duration-secs 660 --report-interval-secs 60 --json` 在同一台 1C/512M 远端机上复现了该问题。
 
 - **修复前（baseline，660s）**：12,023 torrents，均速 **18.22 条/s（1,093 条/分）**，末段跌至 **7 条/s**；根因是 `sample_hashes_new` 316/s→75/s、`sample_hashes_ignored` 17/s→200–296/s，KTable 节点池 9,344→8,838 且新节点被拒。
-- **修复（commit `0b93702`）**：
+- **修复（commit `115b125`）**：
   - 采样节点调度：记录 `last_sampled_at` / `last_new_hash_at` / `no_new_samples`；无新 hash 节点指数退避 300s→6h；遵守节点返回的 interval（60s–6h）；优先最久未采样节点。
   - KTable `NODES_K` 640→1280，节点池约 9k→约 13.9k。
   - 发现流程先判断 KTable 可接收再写 seen 缓存。
@@ -53,11 +53,11 @@
 
 660s 结果并不能代表长期稳态；后续 30 分钟验证（bench2）在 t≈671s 再次掉速，随后依次修复：
 
-- `9278e59`：限制采样 interval/backoff 上限、采样 claim lease、低水位 fallback 与旧无产节点淘汰。
-- `3926850`：fallback 补满完整 batch，并增加每 tick 采样诊断计数。
-- `fa5c739`：节点池换血（10 分钟 stale TTL 淘汰、高水位门控、`find_node` 独立信号量与 40/s 随机目标发现、bootstrap 5 分钟重播种）；后续 bench4 30 分钟验证中出现回归（均速 **14.48 条/s**，t≈489s 掉到 3–6 条/s；bench3/`3926850` 为 **22.12 条/s**），已 **revert**；当前基准仍为 `3926850`。
+- `3665fa0`：限制采样 interval/backoff 上限、采样 claim lease、低水位 fallback 与旧无产节点淘汰。
+- `b57dc31`：fallback 补满完整 batch，并增加每 tick 采样诊断计数。
+- `f3fd18e`：节点池换血（10 分钟 stale TTL 淘汰、高水位门控、`find_node` 独立信号量与 40/s 随机目标发现、bootstrap 5 分钟重播种）；后续 bench4 30 分钟验证中出现回归（均速 **14.48 条/s**，t≈489s 掉到 3–6 条/s；bench3/`b57dc31` 为 **22.12 条/s**），已 **revert**；当前基准仍为 `b57dc31`。
 
-5 小时长跑（bench3，`3926850` 构建，18000s，30s 桶）：
+5 小时长跑（bench3，`b57dc31` 构建，18000s，30s 桶）：
 
 - 总量 **210,421 unique torrents**（duplicate 0），均速 **11.69 条/s = 701 条/分**，CPU 平均 32.6%，峰值 RSS 198.85 MB，网络 rx 16.26 GB（均 903 KB/s）。
 - 每小时：0–60min 17.95/s、60–120min 11.74/s、120–180min 10.44/s、180–240min 9.58/s、240–300min 8.71/s（523 条/分）。

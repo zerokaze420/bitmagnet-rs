@@ -29,7 +29,7 @@ Key resources for the final 120s run: about 63% CPU on 1 vCPU, peak process RSS 
 The full application experienced a throughput drop after roughly 8–10 minutes of running; this was reproduced on the same 1C/512M remote host with `bitmagnet-bench crawl --duration-secs 660 --report-interval-secs 60 --json`.
 
 - **Before fix (baseline, 660s)**: 12,023 torrents, average **18.22 torrents/s (1,093 torrents/min)**, falling to **7 torrents/s** in the final buckets. Root cause: `sample_hashes_new` dropped 316/s→75/s, `sample_hashes_ignored` rose 17/s→200–296/s, and the KTable node pool declined 9,344→8,838 with new nodes rejected.
-- **Fix (commit `0b93702`)**:
+- **Fix (commit `115b125`)**:
   - Sampling node scheduling: track `last_sampled_at` / `last_new_hash_at` / `no_new_samples`; exponentially back off nodes with no new hashes 300s→6h; obey the node-returned interval (60s–6h); prioritize the least-recently sampled nodes.
   - KTable `NODES_K` 640→1280, growing the node pool from about 9k to about 13.9k.
   - Discovery flow checks whether KTable can accept a node before writing to the seen cache.
@@ -53,11 +53,11 @@ See [benchmark.en.md](./benchmark.en.md#long-running-steady-state-test--660-seco
 
 The 660s result does not represent long-term steady state. A follow-up 30-minute validation (bench2) dropped again at about t≈671s and was addressed in sequence:
 
-- `9278e59`: cap sampling interval/backoff, add sample claim leases, low-water fallback, and evict stale unproductive nodes.
-- `3926850`: fallback fills the full batch and adds per-tick sampling diagnostics.
-- `fa5c739`: node-pool refresh (10-minute stale TTL eviction, high-water gating, dedicated `find_node` semaphore with 40/s random-target discovery, bootstrap reseed every 5 minutes); the follow-up bench4 30-minute validation regressed to **14.48 torrents/s** average (dropping to 3–6 torrents/s at t≈489s; bench3/`3926850` was **22.12 torrents/s**), so it has been **reverted**; the current baseline remains `3926850`.
+- `3665fa0`: cap sampling interval/backoff, add sample claim leases, low-water fallback, and evict stale unproductive nodes.
+- `b57dc31`: fallback fills the full batch and adds per-tick sampling diagnostics.
+- `f3fd18e`: node-pool refresh (10-minute stale TTL eviction, high-water gating, dedicated `find_node` semaphore with 40/s random-target discovery, bootstrap reseed every 5 minutes); the follow-up bench4 30-minute validation regressed to **14.48 torrents/s** average (dropping to 3–6 torrents/s at t≈489s; bench3/`b57dc31` was **22.12 torrents/s**), so it has been **reverted**; the current baseline remains `b57dc31`.
 
-5-hour run (bench3 built from `3926850`, 18000s, 30s buckets):
+5-hour run (bench3 built from `b57dc31`, 18000s, 30s buckets):
 
 - **210,421 unique torrents** (duplicate 0), average **11.69 torrents/s = 701 torrents/min**, average CPU 32.6%, peak RSS 198.85 MB, network rx 16.26 GB (average 903 KB/s).
 - Hourly: 0–60min 17.95/s, 60–120min 11.74/s, 120–180min 10.44/s, 180–240min 9.58/s, 240–300min 8.71/s (523 torrents/min).

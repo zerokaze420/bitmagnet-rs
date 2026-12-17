@@ -9,11 +9,11 @@ This document records the conditions, methodology, results, and caveats for real
 | Date | Commit | Duration | Conditions | Result (torrents/s) | Verdict |
 |---|---|---|---|---:|---|
 | 2026-12-16 | `3dd4670` | 120s | bench-host 1C/512M pure crawl, scaling_factor=10 | **32.95** (3,954 torrents) | kept |
-| 2026-12-16 | `0b93702` | 660s | same | before 18.22 → after **28.41** (18,748 unique) | kept (660s window only) |
-| 2026-12-17 | `9278e59` | 30min | same | **18.33** (32,992 torrents; drops after t≈671s) | kept (intermediate; superseded by `3926850`) |
-| 2026-12-17 | `3926850` | 30min | same | **22.12** (39,821 torrents) | **kept (current best baseline)** |
-| 2026-12-17 | `fa5c739` | 30min | same (bench4) | **14.48** (26,058 torrents; drops to 3–6/s at t≈489s) | **reverted** |
-| 2026-12-17 | `3926850` | 5h | same (bench3) | **11.69** (210,421 unique; 701 torrents/min) | kept (long-run record) |
+| 2026-12-16 | `115b125` | 660s | same | before 18.22 → after **28.41** (18,748 unique) | kept (660s window only) |
+| 2026-12-17 | `3665fa0` | 30min | same | **18.33** (32,992 torrents; drops after t≈671s) | kept (intermediate; superseded by `b57dc31`) |
+| 2026-12-17 | `b57dc31` | 30min | same | **22.12** (39,821 torrents) | **kept (current best baseline)** |
+| 2026-12-17 | `f3fd18e` | 30min | same (bench4) | **14.48** (26,058 torrents; drops to 3–6/s at t≈489s) | **reverted** |
+| 2026-12-17 | `b57dc31` | 5h | same (bench3) | **11.69** (210,421 unique; 701 torrents/min) | kept (long-run record) |
 
 > Every future benchmark round must add a new row to this table and update the corresponding charts and `optimization-history` docs.
 
@@ -105,11 +105,11 @@ Standard command:
 
 Root cause: `sample_hashes_new` dropped from **316/s → 75/s**, while `sample_hashes_ignored` rose from **17/s → 200–296/s**; the KTable node pool declined from **9,344 → 8,838** and new nodes were rejected (`k_rej` 600+/s). Re-sampling the same old nodes and exhausting the node pool caused new-hash supply to decay.
 
-### After fix (commit `0b93702`, 660s window)
+### After fix (commit `115b125`, 660s window)
 
 - Total: **18,748 unique torrents**
 - Average: **28.41 torrents/s (1,704 torrents/min)**
-- Within the **660s window**, final buckets stayed at **22–28 torrents/s**; however, a follow-up 30-minute validation dropped sharply at about t≈671s (29.7 → 7.8 torrents/s) and was later addressed by `9278e59` (sample claim, low-water fallback, stale-node eviction) and `3926850` (fallback fills the whole batch). Do not interpret this 660s result as an indefinitely sustainable steady state; see the 5-hour test below.
+- Within the **660s window**, final buckets stayed at **22–28 torrents/s**; however, a follow-up 30-minute validation dropped sharply at about t≈671s (29.7 → 7.8 torrents/s) and was later addressed by `3665fa0` (sample claim, low-water fallback, stale-node eviction) and `b57dc31` (fallback fills the whole batch). Do not interpret this 660s result as an indefinitely sustainable steady state; see the 5-hour test below.
 - Resources: CPU **57.7%**, RSS **118 MB**, peak **127.8 MB**, no OOM, no panic
 
 | Bucket | 60s | 120s | 180s | 240s | 300s | 360s | 420s | 480s | 540s | 600s |
@@ -129,7 +129,7 @@ Key fixes:
 
 ## 5-hour long-run test (18000s)
 
-Test conditions: `bench-host` (1 vCPU / 512 MiB / Debian 12, Proxmox VM), no database, no HTTP/WebUI, real DHT, `scaling_factor=10`; 30s buckets, **588 samples**. Run with the bench3 binary built from `3926850`.
+Test conditions: `bench-host` (1 vCPU / 512 MiB / Debian 12, Proxmox VM), no database, no HTTP/WebUI, real DHT, `scaling_factor=10`; 30s buckets, **588 samples**. Run with the bench3 binary built from `b57dc31`.
 
 Command:
 
@@ -168,7 +168,7 @@ Command:
 - First 10 minutes peaked at about **35.4 torrents/s**, then gradually declined; final buckets were **7.9–8.8 torrents/s**, and the fifth hour averaged **8.7 torrents/s (523 torrents/min)**.
 - This was **not sampling starvation**: `sample_ok` stayed stable at 36–39/s and sampling tasks kept running.
 - The cause was **rising duplicate hash share (dedup saturation)**: `sample_hashes_new` fell from 164/s to 79/s while `ignored` rose from 208/s to 291/s, reducing useful `get_peers`/`metadata` output; the node pool also declined from 13.4k to 9.8k under eviction.
-- Follow-up node-pool refresh commit `fa5c739` (stale TTL eviction, high-water gating, dedicated `find_node` semaphore) regressed in the bench4 30-minute validation (**14.48 torrents/s**, dropping to 3–6 torrents/s at t≈489s; bench3/`3926850` was 22.12 torrents/s), so it has been **reverted**; the current baseline remains `3926850`.
+- Follow-up node-pool refresh commit `f3fd18e` (stale TTL eviction, high-water gating, dedicated `find_node` semaphore) regressed in the bench4 30-minute validation (**14.48 torrents/s**, dropping to 3–6 torrents/s at t≈489s; bench3/`b57dc31` was 22.12 torrents/s), so it has been **reverted**; the current baseline remains `b57dc31`.
 
 <style>
 .chart-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(320px,1fr));gap:16px;margin:20px 0}
@@ -285,7 +285,7 @@ Command:
           fill: false
         },
         {
-          label: 'After fix (0b93702)',
+          label: 'After fix (115b125)',
           data: [29.8, 31.7, 38.7, 30.6, 29.4, 27.4, 27.3, 22.7, 23.2, 27.7],
           borderColor: '#34d399',
           backgroundColor: 'rgba(52,211,153,0.15)',
@@ -437,7 +437,7 @@ Command:
 | MagnetDB (arXiv 2501.09275) | magnetico **28,606,694 torrents over 5.75 years** | ≈0.16 torrents/s (about 13.6k/day) | Long-term average including index growth and operational variance | https://arxiv.org/abs/2501.09275 |
 | IEEE DSC 2016, *A Measurement Study on Mainline DHT and Magnet Link* | **10,149,649 magnet links over 10 days** | ≈13.5 torrents/s | Used **32,768 Sybil nodes** passively receiving `get_peers` (Sybil attack, not a sampling crawler) | https://ieeexplore.ieee.org/document/7866102 |
 | bitmagnet-rs 120s run (pure crawl) | **3,954 / 120s** | **32.95 torrents/s (1,977 torrents/min)** | Single 1 vCPU / 512 MiB host, short-window methodology | — |
-| bitmagnet-rs 5h run (bench3, `3926850`) | **210,421 unique / 5h** | **11.69 torrents/s (701 torrents/min)**; last hour **523 torrents/min (≈8.72/s)** | Same 1 vCPU / 512 MiB host; gradual decay from dedup saturation | — |
+| bitmagnet-rs 5h run (bench3, `b57dc31`) | **210,421 unique / 5h** | **11.69 torrents/s (701 torrents/min)**; last hour **523 torrents/min (≈8.72/s)** | Same 1 vCPU / 512 MiB host; gradual decay from dedup saturation | — |
 
 Conclusion: the **120s** run reached **32.95 torrents/s (1,977 torrents/min)**, above the bitmagnet FAQ upper bound of 1,000 torrents/min. The **5-hour long run** averaged **11.69 torrents/s (701 torrents/min)**, which falls within the FAQ's typical **100–1,000 torrents/min** range; its last hour was **523 torrents/min**, and the 5h average is about **42k/hour**, above the author's reported ~5k/hour. Over longer horizons, new-hash output still decays as dedup saturates and is nowhere near the steady-state magnitude of MagnetDB's 5.75-year average (~0.16/s). Sources differ in hardware, network, whether database/HTTP is included, node strategy, and counting methodology, so they are not strict benchmark reproductions.
 
@@ -468,7 +468,7 @@ Results:
 ### Full-application long-run stability observations
 
 - **2026-12-16 21:57 restart (pre-fix build)**: first 7 minutes reached **500–1,470 torrents/min**; after 14:05 UTC it dropped to **50–134 torrents/min** (average about **75 torrents/min**) — the same root cause as the long-running benchmark drop.
-- **After fix (commit `0b93702`, 23:10 restart)**: during the first 5 minutes after restart, torrents grew from **17,138 → 23,173** (about **1,150 torrents/min**).
+- **After fix (commit `115b125`, 23:10 restart)**: during the first 5 minutes after restart, torrents grew from **17,138 → 23,173** (about **1,150 torrents/min**).
 
 ## Benchmark scripts
 
