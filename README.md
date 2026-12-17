@@ -7,6 +7,8 @@ English | [简体中文](./README.zh-CN.md)
 [![Rust 2021](https://img.shields.io/badge/Rust-2021-orange?logo=rust&logoColor=white)](https://www.rust-lang.org/)
 [![GHCR image](https://img.shields.io/badge/ghcr.io-bitmagnet--rs-blue?logo=docker&logoColor=white)](https://github.com/zerokaze420/bitmagnet-rs/pkgs/container/bitmagnet-rs)
 
+> **Alpha notice:** This project is currently in **Alpha** and has only been **partially validated in production** (alpha, partially validated in production). Protocols, APIs, and configuration may still change; use in production with caution. Online-validation benchmark records are currently kept in [docs/benchmark.md](./docs/benchmark.md) ([English](./docs/benchmark.en.md)) and [docs/optimization-history.md](./docs/optimization-history.md) ([English](./docs/optimization-history.en.md)).
+
 Rust port of the bitmagnet-ng backend: a DHT crawler, BEP 9 metadata fetcher, BEP 33 scraper, content classifier, PostgreSQL storage, Torznab/GraphQL/HTTP API, and an embedded React Web UI.
 
 ## Table of Contents

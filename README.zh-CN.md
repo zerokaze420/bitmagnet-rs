@@ -7,6 +7,8 @@
 [![Rust 2021](https://img.shields.io/badge/Rust-2021-orange?logo=rust&logoColor=white)](https://www.rust-lang.org/)
 [![GHCR 镜像](https://img.shields.io/badge/ghcr.io-bitmagnet--rs-blue?logo=docker&logoColor=white)](https://github.com/zerokaze420/bitmagnet-rs/pkgs/container/bitmagnet-rs)
 
+> **Alpha 提示：** 本项目目前处于 **Alpha** 阶段，仅经过部分线上验证（alpha, partially validated in production）。协议、API 和配置仍可能发生变化，生产使用请谨慎。线上验证的 benchmark 记录目前保存在 [docs/benchmark.md](./docs/benchmark.md) 和 [docs/optimization-history.md](./docs/optimization-history.md)。
+
 Rust 版 bitmagnet-ng 后端：包含 DHT 爬虫、BEP 9 元数据抓取、BEP 33 scrape、内容分类、PostgreSQL 存储、Torznab/GraphQL/HTTP API，以及内嵌 React Web UI。
 
 ## 目录
