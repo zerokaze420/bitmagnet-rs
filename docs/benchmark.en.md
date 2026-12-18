@@ -170,6 +170,69 @@ Command:
 - The cause was **rising duplicate hash share (dedup saturation)**: `sample_hashes_new` fell from 164/s to 79/s while `ignored` rose from 208/s to 291/s, reducing useful `get_peers`/`metadata` output; the node pool also declined from 13.4k to 9.8k under eviction.
 - Follow-up node-pool refresh commit `f3fd18e` (stale TTL eviction, high-water gating, dedicated `find_node` semaphore) regressed in the bench4 30-minute validation (**14.48 torrents/s**, dropping to 3–6 torrents/s at t≈489s; bench3/`b57dc31` was 22.12 torrents/s), so it has been **reverted**; the current baseline remains `b57dc31`.
 
+## 24-hour ultra-long test (86400s)
+
+Test conditions: `bench-host` (1 vCPU / 512 MiB / Debian 12, Proxmox VM), no database, no HTTP/WebUI, real DHT, `scaling_factor=10`; 60s buckets, **1,426 samples**, 24 continuous hours from 2026-12-17 07:06 to 2026-12-18 07:06 (CST). Build `0.2.9`.
+
+Command:
+
+```bash
+./dist/bitmagnet-bench-linux-amd64 crawl \
+  --duration-secs 86400 \
+  --scaling-factor 10 \
+  --report-interval-secs 60 \
+  --json > long24h.json
+```
+
+Raw data: [`docs/data/long24h.json`](./data/long24h.json) (60s series + final `crawl_stats`).
+
+### Overall metrics
+
+- Total: **585,936 torrents** (unique 585,936, duplicate 0)
+- Average: **6.78/s = 407/min**
+- First-minute peak **38.8/s**; highest 1-minute value **47.3/s**; last-hour average **4.2/s**
+- CPU average: **25.9%**
+- RSS: **273 MiB** at the end, peak **292.6 MiB**
+- Network: rx **45.3 GB** (~525 KB/s average), tx **5.8 GB**
+- Files **22,516,094**; metadata 24.6 GB
+- KTable at the end: **9,485** nodes / **1,019** hashes; no panic / OOM
+
+### Hourly data
+
+| Window | torrents | rate (t/s) | rate (t/min) |
+|---:|---:|---:|---:|
+| 00–01 h | 62,443 | 17.35 | 1041 |
+| 01–02 h | 40,500 | 11.25 | 675 |
+| 02–03 h | 36,440 | 10.12 | 607 |
+| 03–04 h | 32,044 | 8.90 | 534 |
+| 04–05 h | 28,879 | 8.02 | 481 |
+| 05–06 h | 26,334 | 7.32 | 439 |
+| 06–07 h | 24,114 | 6.70 | 402 |
+| 07–08 h | 23,563 | 6.55 | 393 |
+| 08–09 h | 22,503 | 6.25 | 375 |
+| 09–10 h | 22,825 | 6.34 | 380 |
+| 10–11 h | 23,902 | 6.64 | 398 |
+| 11–12 h | 21,511 | 5.98 | 359 |
+| 12–13 h | 20,677 | 5.74 | 345 |
+| 13–14 h | 20,871 | 5.80 | 348 |
+| 14–15 h | 18,910 | 5.25 | 315 |
+| 15–16 h | 18,900 | 5.25 | 315 |
+| 16–17 h | 18,802 | 5.22 | 313 |
+| 17–18 h | 17,768 | 4.94 | 296 |
+| 18–19 h | 17,751 | 4.93 | 296 |
+| 19–20 h | 17,893 | 4.97 | 298 |
+| 20–21 h | 18,520 | 5.14 | 309 |
+| 21–22 h | 18,223 | 5.06 | 304 |
+| 22–23 h | 17,185 | 4.77 | 286 |
+| 23–24 h | 15,292 | 4.25 | 255 |
+
+### Trend and cause
+
+- Sampling never starved: `sample_ok` stayed at **36–41/s** throughout, the same as the 5h run.
+- The decay comes from a rising share of duplicate hashes (dedup saturation): `sample_hashes_new` drops from **157/s (h00) to ~59–64/s**, `sample_hashes_ignored` rises from **225/s to ~300/s**; downstream `get_peers_ok` falls 316/s → 114/s and `metadata_success` 17.1/s → 4.2/s.
+- Resources are stable (CPU, RSS, KTable nodes all normal), so this is not resource exhaustion. The tail still holds ~4.2/s (255/min), below the 120s short run's 32.95/s; long-run dedup saturation remains an open optimization target (node pool churn / duplicate hash filtering).
+
+
 <style>
 .chart-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(320px,1fr));gap:16px;margin:20px 0}
 .chart-card{background:#0b1220;border:1px solid #26344a;border-radius:12px;padding:14px 14px 10px;box-shadow:0 8px 24px rgba(0,0,0,.28)}
